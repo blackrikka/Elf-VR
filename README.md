@@ -1,20 +1,37 @@
 # ELF VR
 
-저가형 경량 VR 헤드셋 프로젝트입니다. 3D 프린트 셸과 Linux 기반 OS를 사용하며, PC에 연결하는 방식(tethered)과 단독 실행(standalone) 방식을 모두 지원하는 것을 목표로 합니다. 예산을 최소화하는 것이 핵심 설계 제약입니다.
+저가형 경량 VR 헤드셋 프로젝트입니다. 3D 프린트 셸, Android 기반 SBC(RK3576), ESP32-S3 센서 허브와 BLE 컨트롤러를 조합합니다. PC에는 USB-C 테더(유선) 또는 Wi-Fi 6(무선)으로 연결해 스트리밍합니다. 예산이 가장 중요한 설계 제약입니다.
 
-## 목표
+> **가상 설계안 · 미검증 (r1).** 부품 호환성과 핀 배치는 구매 전 데이터시트와 보드 회로도로 검증해야 합니다. 예산은 재확정이 필요합니다.
 
-저렴한 LCD 패널, 범용 렌즈, 저가 IMU 브레이크아웃 보드를 조합해 3DoF(머리 회전 추적) VR 경험을 먼저 구현합니다. 1단계(Phase 0)는 PC에 유선으로 연결하는 프로토타입으로, 총 예산 상한은 약 $120입니다. 이후 단계에서 SBC 기반 단독 실행(Phase 1)과 글로벌 셔터 카메라 기반 6DoF(Phase 2)로 확장합니다.
+## 현재 설계 (r1)
+
+| 항목 | 내용 |
+|---|---|
+| 헤드셋 연산 | SBC RK3576 4 GB (ROCK 4D급), Android 14(AOSP) 목표, OpenXR 런타임 |
+| 헤드셋 센서 | ESP32-S3 mini 센서 허브 + EV_ICM-45686 평가 보드 (SPI), ESKF 1 kHz, USB HID로 SBC에 전송 |
+| 디스플레이 | 5.5–6″ 2K급 LCD (≥90 Hz), HDMI→MIPI 드라이버, 실효 ≈14 PPD |
+| 컨트롤러 ×2 | ESP32-S3 mini + EV_ICM-45686 + 썸스틱·트리거·버튼, BLE로 방향 값 전송 (≤ ~250 Hz) |
+| 추적 | 3DoF (헤드·컨트롤러). 6DoF는 Phase 2 (카메라) |
+| 연결 | 유선: USB-C 테더, 무선: Wi-Fi 6 |
+| 무게 | 헤드셋 ≈ 527 g (목표 ≤ 550 g), 컨트롤러 ≈ 50 g/개 |
+| 예산 | 최저가 ₩372,000, 중앙값 ≈ ₩469,000, 상한 ₩566,000 — **목표 ₩250,000–299,999 미달, 재확정 필요** |
+
+자세한 내역은 [docs/BOM.md](docs/BOM.md)를, 연결 구조와 배선·실장 가이드는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)를 참고하세요.
 
 ## 단계별 로드맵
 
-| 단계 | 내용 | 추정 비용 (USD) | 추적 자유도 | 핵심 구성 |
-|------|------|-----------------|-------------|-----------|
-| Phase 0 | PC 유선 연결 프로토타입 | $80 - $120 | 3DoF | 5.5-6" 1440p LCD, 렌즈, IMU, PETG/ASA 셸 |
-| Phase 1 | 단독 실행 (RK3588 SBC) | $230 - $270 (누적) | 3DoF | Phase 0 + RK3588 SBC, 배터리, 방열 |
-| Phase 2 | 6DoF (SLAM) | +$60 - $80 | 6DoF | Phase 1 + 글로벌 셔터 카메라 2-4개, Monado SLAM |
+| 단계 | 내용 | 추가 비용 (₩) | 추적 자유도 | 상태 |
+|---|---|---|---|---|
+| Phase 0 (r0) | Pico + BNO085 PC 유선 프로토타입 | — | 3DoF | 폐기 (r1에서 제외) |
+| Phase 1 (r1) | SBC 헤드셋 + 센서 허브 + 컨트롤러 ×2 + 유선/무선 스트리밍 | 372,000–566,000 (합계) | 3DoF | 설계 중, 예산 재확정 필요 |
+| Phase 2 | + OV9281 카메라 ×4 (6DoF SLAM) | +70,000–110,000 | 6DoF | 예산 밖 |
 
-비용은 대략적인 추정치이며, 구매 전 실제 가격을 확인해야 합니다. 자세한 내역은 [docs/BOM.md](docs/BOM.md)를 참고하세요.
+Android용 OpenXR 런타임(Monado 후보)과 Virtual Desktop 호환성은 가장 큰 위험으로, 먼저 검증합니다. 목록은 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7을 참고하세요.
+
+## 배선·실장 원칙
+
+웨어러블 빌드에는 브레드보드를 쓰지 않습니다. 브레드보드는 벤치 bring-up에만 씁니다. 납땜 점대점 배선과 만능기판을 쓰고, IMU 보드는 프린트 보스에 나사로 고정합니다(핫글루 금지). 상세 가이드는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6에 있습니다.
 
 ## 저장소 구조
 
@@ -22,21 +39,29 @@
 Elf-VR/
 ├── README.md                  # 이 문서
 ├── docs/
-│   ├── BOM.md                 # 부품 목록 (단계별 비용)
-│   ├── ARCHITECTURE.md        # 소프트웨어/하드웨어 아키텍처
-│   └── VERIFICATION.md        # Phase 0 인수 체크리스트
+│   ├── BOM.md                 # 부품 목록 (KRW, r1 기준) · 예산 상태
+│   ├── ARCHITECTURE.md        # r1 구조, 데이터 흐름, 배선·실장 가이드, 위험
+│   ├── VERIFICATION.md        # r1 인수 체크리스트
+│   └── design/
+│       ├── elf_vr_viewer.html # 3D 구상도 · 회로도 A/B/컨트롤러 · 무게·전력·비용 뷰어
+│       └── NETLIST.md         # 시트 A/B/C 넷리스트
 ├── hardware/
 │   ├── README.md              # 셸 파라미터, STL 내보내기 방법
 │   └── shell/
-│       └── elf_shell.scad    # 파라메트릭 OpenSCAD 헤드셋 셸
-├── firmware/
+│       └── elf_shell.scad     # 파라메트릭 OpenSCAD 헤드셋 셸
+├── firmware/                  # 센서 펌웨어 (진행 중, firmware 작업에서 관리)
 │   └── imu/
 │       ├── README.md          # IMU 리더 사용법
 │       └── read_imu.py        # IMU 읽기 스크립트 (시뮬레이션 모드 포함)
+├── tools/                     # 보조 도구
+│   ├── stl_to_json.py         # STL → JSON 변환
+│   └── eskf_sim.py            # ESKF 시뮬레이션 (진행 중, firmware 작업에서 관리)
 ├── os/
 │   └── README.md              # OS 이미지 빌드 계획 (TODO)
 └── .gitignore
 ```
+
+`firmware/sensor_hub`(ESP32-S3 센서 허브 펌웨어)는 firmware 작업에서 추가 중입니다.
 
 ## 개발 역할 분담
 
@@ -50,6 +75,8 @@ Elf-VR/
 ```bash
 python3 firmware/imu/read_imu.py --simulate --seconds 2
 ```
+
+3D 구상도와 회로도는 `docs/design/elf_vr_viewer.html`을 브라우저로 열어 확인합니다.
 
 ## 라이선스
 
