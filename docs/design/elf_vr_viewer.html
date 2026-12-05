@@ -263,14 +263,14 @@ tfoot td{font-weight:700;background:var(--surface-2)}
       <h3>부품을 선택하세요</h3>
       <p class="muted small">3D 구상도의 부품 또는 라벨을 누르면 이름, 규격, 추정 가격, 무게, 연결 정보가 여기에 표시됩니다.</p>
     </div>
-    <p class="muted small" style="margin:10px 0 0">좌표계: X 가로 0–150, Y 세로 0–87, Z 깊이 0–58 mm (Z=0 얼굴 쪽). 컨트롤러는 헤드셋 전방 좌우 바깥쪽에 구상. 3D 장면은 중심 기준으로 변환해 표시합니다. 셸 치수는 OpenSCAD 기본값(<span class="mono">elf_shell.scad</span>)입니다. EV_ICM-45686 평가 보드 치수는 미확인이며 25×25×3 mm로 가정했습니다.</p>
+    <p class="muted small" style="margin:10px 0 0">좌표계: X 가로 0–150, Y 세로 0–87, Z 깊이 0–58 mm (Z=0 얼굴 쪽). 컨트롤러는 헤드셋 전방 좌우 바깥쪽에 구상. 3D 장면은 중심 기준으로 변환해 표시합니다. 셸 치수는 OpenSCAD 기본값(<span class="mono">elf_shell.scad</span>)입니다. ICM-45686 모듈(핀헤더형) 치수는 미확인이며 25×25×3 mm 플레이스홀더로 가정했습니다 (치수 미확인).</p>
   </section>
 
   <!-- ===== Tab 2: Sheet A ===== -->
   <section class="panel" id="p-sa" role="tabpanel" aria-labelledby="tab-sa" hidden>
-    <p class="sch-legend">센서 허브(ESP32-S3 mini)와 EV_ICM-45686 평가 보드의 SPI 연결입니다. 핀 배치는 예시이며 보드 핀맵·회로도로 확인합니다. 가로로 스크롤하면 전체 회로도를 볼 수 있습니다.</p>
+    <p class="sch-legend">센서 허브(ESP32-S3 mini)와 ICM-45686 모듈(핀헤더형)의 SPI 연결입니다. 핀 배치는 예시이며 보드 핀맵·회로도로 확인합니다. 가로로 스크롤하면 전체 회로도를 볼 수 있습니다.</p>
     <div class="sch-box" id="sheetA" role="region" aria-label="회로도 시트 A, 가로 스크롤 가능" tabindex="0"></div>
-    <p class="sch-note">EV_ICM-45686 평가 보드의 헤더 핀배치, 크기, 온보드 전압 레귤레이션과 레벨 변환은 미검증입니다. 구매 전 보드 회로도·핀맵 확인 필요. C1·C2는 보드 내장 시 생략 가능.</p>
+    <p class="sch-note">ICM-45686 모듈의 핀헤더 핀맵, 크기, 온보드 레귤레이터와 레벨 변환은 미검증입니다. 모듈의 레귤레이터/레벨 변환 유무와 SPI·I2C 지원 확인 후 3V3 직결 여부 결정. C1·C2는 모듈 내장 시 생략 가능.</p>
   </section>
 
   <!-- ===== Tab 3: Sheet B ===== -->
@@ -282,14 +282,14 @@ tfoot td{font-weight:700;background:var(--surface-2)}
 
   <!-- ===== Tab 4: Sheet C (controller) ===== -->
   <section class="panel" id="p-sc" role="tabpanel" aria-labelledby="tab-sc" hidden>
-    <p class="sch-legend">컨트롤러 1개의 회로입니다. 좌·우 동일 회로 2개를 씁니다. 센서 허브와 같은 ESP32-S3 mini + EV_ICM-45686 구성이며, 융합 방향 값을 BLE 점선으로 SBC에 보냅니다.</p>
+    <p class="sch-legend">컨트롤러 1개의 회로입니다. 좌·우 동일 회로 2개를 씁니다. 센서 허브와 같은 ESP32-S3 mini + ICM-45686 모듈 구성이며, 융합 방향 값을 BLE 점선으로 SBC에 보냅니다.</p>
     <div class="sch-box" id="sheetC" role="region" aria-label="회로도 컨트롤러, 가로 스크롤 가능" tabindex="0"></div>
     <p class="sch-note">GPIO 배정과 입력부 모델은 예시입니다(보드 핀맵 확인). BLE 방향 값은 약 250 Hz 이하(알림 대역폭 한계), 원시 샘플은 더 낮은 속도의 옵션. 배터리 말기 전압과 레귤레이터 방식은 실측 전까지 미검증.</p>
   </section>
 
   <!-- ===== Tab 5: BOM / power / weight ===== -->
   <section class="panel" id="p-bom" role="tabpanel" aria-labelledby="tab-bom" hidden>
-    <div class="note-box"><strong>가상 설계안 — 부품 호환성·핀 배치는 구매 전 데이터시트로 검증 필요.</strong> 아래 값은 대략치이며 실제 구매가나 측정치가 아닙니다. <strong>예산 재확정 필요:</strong> 최저가 합계도 ₩299,999 상한을 넘습니다.</div>
+    <div class="note-box"><strong>가상 설계안 — 부품 호환성·핀 배치는 구매 전 데이터시트로 검증 필요.</strong> 아래 값은 대략치이며 실제 구매가나 측정치가 아닙니다. <strong>예산 재확정 필요:</strong> 최저가 합계 ₩327,000도 목표 상한 ₩299,999를 넘습니다 (최저가 기준 ₩27,001 초과).</div>
 
     <h2 style="margin-top:16px">무게 추정</h2>
     <div class="stat" id="bomStats"></div>
@@ -328,7 +328,7 @@ tfoot td{font-weight:700;background:var(--surface-2)}
           <tr><td>SBC RK3576</td><td class="num">8 – 12</td><td>r0 추정 유지, 실측 필요</td></tr>
           <tr><td>패널 + 드라이버 보드</td><td class="num">3 – 4</td><td></td></tr>
           <tr><td>팬 (40 mm)</td><td class="num">1</td><td></td></tr>
-          <tr><td>ESP32-S3 센서 허브 + EV_ICM-45686</td><td class="num">0.3 – 0.5</td><td>EV 보드 소비전력 미확인</td></tr>
+          <tr><td>ESP32-S3 센서 허브 + ICM-45686 모듈</td><td class="num">0.3 – 0.5</td><td>모듈 소비전력 미확인</td></tr>
           <tr><td><strong>합계 (전형)</strong></td><td class="num"><strong>12 – 18</strong></td><td>컨트롤러 각 ≈ 0.3 W는 헤드셋 전력에서 제외</td></tr>
         </tbody>
       </table>
@@ -347,6 +347,30 @@ tfoot td{font-weight:700;background:var(--surface-2)}
         </tbody>
       </table>
     </div>
+    <h2 style="margin-top:18px">목표 성능과 예산 (대략 추정)</h2>
+    <p class="muted small" style="margin:4px 0 8px">아래 수치는 공식 사양을 바탕으로 한 추정이며 확인이 필요합니다 (공식 사양 기준 추정, 확인 필요). 상세는 docs/BOM.md §10.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>항목</th><th>Quest Pro</th><th>Pico 4</th><th>ELF VR (r1)</th></tr></thead>
+        <tbody>
+          <tr><td>눈당 해상도</td><td>≈ 1800×1920</td><td>≈ 2160×2160</td><td>≈ 1280×1440</td></tr>
+          <tr><td>PPD (추정)</td><td>≈ 17</td><td>≈ 20</td><td>≈ 14</td></tr>
+          <tr><td>광학</td><td>pancake</td><td>pancake</td><td>aspheric</td></tr>
+          <tr><td>추적</td><td>6DoF</td><td>6DoF</td><td>3DoF</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-wrap" style="margin-top:10px">
+      <table>
+        <thead><tr><th>예산 구간 (대략)</th><th>구성</th><th>목표 성능 (추정)</th></tr></thead>
+        <tbody>
+          <tr><td>≈ ₩30–35만</td><td>3DoF PCVR 뷰어 (r1 설계 범위에 가까움)</td><td>≈ 14 PPD, 3DoF</td></tr>
+          <tr><td>≈ ₩60–80만</td><td>4K 패널 + 6DoF 카메라 + RK3588급 SBC</td><td>≈ 20 PPD, 6DoF</td></tr>
+          <tr><td>≥ ₩100만</td><td>pancake 광학 시도</td><td>pancake 광학 (시도 단계)</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted small" style="margin:8px 0 0">현재 r1 설계 합계 ≈ ₩327,000–422,000은 목표 ₩250,000–299,999보다 높습니다. Quest Pro·Pico 4급 해상도와 6DoF는 이 예산으로 도달할 수 없습니다. 모든 값은 대략적인 추정치입니다.</p>
   </section>
 </div>
 
@@ -369,7 +393,7 @@ const PARTS = [
   {id:'panel', grp:'head', phase:0, name:'LCD 패널 5.5–6″ (2K급, ≥90 Hz)', spec:'≈2560×1440 · 실효 ≈14 PPD · MIPI DSI/eDP 확정 필요', krw:[70000,90000], weightG:50, note:'', connects:'드라이버 보드 포함 가격'},
   {id:'driver', grp:'head', phase:0, name:'HDMI→MIPI 드라이버 보드', spec:'60×40×3 mm, HDMI IN / 5V IN / MIPI OUT', krw:null, weightG:20, note:'패널 행 포함', connects:'HDMI (SBC) · 5V · FPC → 패널'},
   {id:'fpc', grp:'head', phase:0, name:'FPC 케이블', spec:'MIPI, 패널 ↔ 드라이버 보드', krw:null, weightG:3, note:'패널 행 포함', connects:'드라이버 MIPI OUT ↔ 패널 MIPI IN'},
-  {id:'imu', grp:'head', phase:0, name:'EV_ICM-45686 평가 보드 (헤드셋)', spec:'치수 미확인 (3D 가정 25×25×3 mm) · SPI · INT1 · 구매 전 핀맵 확인', krw:[40000,73000], weightG:5, note:'', connects:'ESP32-S3 mini SPI (CS·MOSI·SCLK·MISO) · INT1. 짧은 납땜 배선'},
+  {id:'imu', grp:'head', phase:0, name:'ICM-45686 모듈 (헤드셋, 핀헤더형)', spec:'치수 미확인 (3D 가정 25×25×3 mm) · SPI · INT1 · 모듈 핀맵 확인 필요', krw:[25000,25000], priceNote:'사용자 확인 가격, 판매처·재고 확인 필요', weightG:5, note:'', connects:'ESP32-S3 mini SPI (CS·MOSI·SCLK·MISO) · INT1. 핀헤더 연결 (소켓 또는 점퍼)'},
   {id:'esp', grp:'head', phase:0, name:'ESP32-S3 mini (센서 허브)', spec:'25×19×1.5 mm · USB 호스트 연결 · Wi-Fi/BT 펌웨어 비활성', krw:[5000,8000], weightG:2, note:'', connects:'IMU SPI · USB → SBC USB-A #1 (HID)'},
   {id:'foam', grp:'head', phase:0, name:'얼굴 폼 패드 · 스트랩 · 나사 · 방열판 · 팬 · 기판·배선 (묶음)', spec:'외곽 136×78 mm, 두께 4 mm (폼 기준)', krw:[20000,22000], weightG:20, note:'', connects:'본체 셸 얼굴 개구부'},
   {id:'strap', grp:'head', phase:0, name:'헤드 스트랩', spec:'폭 약 25 mm, 셸 측면 ↔ 후면 팩', krw:null, weightG:25, note:'묶음 행 포함', connects:'본체 셸 측면 ↔ 후면 팩'},
@@ -386,7 +410,7 @@ const PARTS = [
   {id:'mount', grp:'head', phase:1, name:'배터리 홀더 · 스트랩 마운트', spec:'배터리와 스트랩 고정 부품', krw:null, weightG:15, note:'묶음 행 포함', connects:'하우징 ↔ 스트랩'},
   {id:'ctrl', grp:'ctrl', phase:'c', name:'컨트롤러 (3D 구상, ×2)', spec:'그립 Ø30×110 mm 구상 · 썸스틱 + 트리거 · BLE', krw:null, qty:2, weightG:null, note:'아래 구성 행 합계', connects:'BLE → 헤드셋 SBC (방향 값 ≤ ~250 Hz)'},
   {id:'ctrl_mcu', grp:'ctrl', phase:'c', name:'ESP32-S3 mini (컨트롤러)', spec:'BLE 5 · USB-C · FPU (ESKF 1 kHz 실행)', krw:[5000,8000], qty:2, weightG:2, note:'', connects:'IMU SPI · 입력부 ADC/GPIO · BLE'},
-  {id:'ctrl_imu', grp:'ctrl', phase:'c', name:'EV_ICM-45686 평가 보드 (컨트롤러)', spec:'치수 미확인 · SPI · 구매 전 핀맵 확인', krw:[40000,73000], qty:2, weightG:5, note:'', connects:'ESP32-S3 mini SPI · INT1'},
+  {id:'ctrl_imu', grp:'ctrl', phase:'c', name:'ICM-45686 모듈 (컨트롤러, 핀헤더형)', spec:'치수 미확인 · SPI · 모듈 핀맵 확인 필요', krw:[25000,25000], priceNote:'사용자 확인 가격, 판매처·재고 확인 필요', qty:2, weightG:5, note:'', connects:'ESP32-S3 mini SPI · INT1'},
   {id:'ctrl_stick', grp:'ctrl', phase:'c', name:'썸스틱 (아날로그 2축 + 누름)', spec:'예시 모듈 · ADC 2 + 스위치 1', krw:[2000,3000], qty:2, weightG:3, note:'', connects:'ADC · GPIO'},
   {id:'ctrl_trig', grp:'ctrl', phase:'c', name:'트리거 + 버튼 2개', spec:'ADC 또는 디지털 스위치 (예시)', krw:[2000,3000], qty:2, weightG:2, note:'', connects:'ADC · GPIO'},
   {id:'ctrl_batt', grp:'ctrl', phase:'c', name:'LiPo 400 mAh + 충전·보호 + 3V3 레귤레이터', spec:'3.7 V 단셀 · 말기 전압 확인', krw:[5000,7000], qty:2, weightG:11, note:'', connects:'BAT → 충전·보호 → 3V3 → ESP32-S3'},
@@ -443,14 +467,14 @@ tabEls.forEach((t, i) => {
 
 /* ---------- 회로도 (SVG, 데이터 기반) ---------- */
 const SHEET_A = {
-  title: '시트 A — 센서 허브 (ESP32-S3 mini + EV_ICM-45686)', w: 1000, h: 690,
+  title: '시트 A — 센서 허브 (ESP32-S3 mini + ICM-45686 모듈)', w: 1000, h: 690,
   legend: [['pwr','3V3 전원',''],['gnd','GND',''],['data','SPI · INT · USB',''],['pwr','5V 전원','']],
   blocks: [
     {x:30, y:150, w:200, h:150, t:'SBC RK3576 (호스트)', s:'USB-A #1 · HID 1 kHz 목표', c:'p-acc', p:[[230,200,'USB D+','r'],[230,224,'USB D−','r'],[230,248,'5V','r'],[230,272,'GND','r']]},
     {x:330, y:150, w:300, h:260, t:'ESP32-S3 mini (센서 허브)', s:'25×19×1.5 mm · Wi-Fi/BT 비활성', c:'p-acc', p:[
       [330,200,'USB D+ (GPIO20)','l'],[330,224,'USB D− (GPIO19)','l'],[330,248,'5V (VBUS)','l'],[330,272,'GND','l'],
       [630,200,'GPIO10 · CS','r'],[630,224,'GPIO11 · MOSI','r'],[630,248,'GPIO12 · SCLK','r'],[630,272,'GPIO13 · MISO','r'],[630,296,'GPIO4 · INT1','r'],[630,330,'3V3 → VDD','r'],[630,354,'3V3 → VDDIO','r'],[630,378,'GND','r']]},
-    {x:700, y:150, w:240, h:260, t:'EV_ICM-45686 평가 보드', s:'치수 미확인 · SPI · 핀맵 확인', c:'p-acc', p:[
+    {x:700, y:150, w:240, h:260, t:'ICM-45686 모듈 (핀헤더형)', s:'치수 미확인 · SPI · 모듈 핀맵 확인 필요', c:'p-acc', p:[
       [700,200,'CS','l'],[700,224,'SDI (MOSI)','l'],[700,248,'SCLK','l'],[700,272,'SDO (MISO)','l'],[700,296,'INT1','l'],[700,330,'VDD','l'],[700,354,'VDDIO','l'],[700,378,'GND','l']]},
     {x:700, y:470, w:110, h:44, t:'C1 100 nF', sm:true, c:'', p:[[755,470,'','t'],[755,514,'','b']]},
     {x:840, y:470, w:110, h:44, t:'C2 1 µF', sm:true, c:'', p:[[895,470,'','t'],[895,514,'','b']]}
@@ -472,9 +496,9 @@ const SHEET_A = {
     {c:'pwr', p:[[755,410],[755,470],[895,470]], f:[762,440,'VDD']},
     {c:'gnd', p:[[755,514],[755,540],[895,540],[895,514]], f:[800,556,'GND']}
   ],
-  texts: [[330,428,'SPI 배정은 예시 (보드 핀맵으로 재확인)','pt em'],[700,580,'C1·C2는 보드 내장 레귤레이션 확인 후 생략 가능','pt']],
-  notes: [{x:30, y:440, w:330, h:120, lines:['구매 전 보드 회로도·핀맵 확인 (미검증)','EV_ICM-45686: 헤더 핀배치·크기·레귤레이션 미확인','VDD/VDDIO 전압 레벨은 보드 사양으로 확인','GPIO10–13, GPIO4 배정은 예시 (보드 핀맵)','배선 ≤ 10 cm, SPI 4–8 MHz 목표']}],
-  tb: ['ELF VR · 시트 A', '센서 허브 — ESP32-S3 mini + EV_ICM-45686', 'r1 (가상 설계, 미검증)']
+  texts: [[330,428,'SPI 배정은 예시 (모듈 핀맵으로 재확인)','pt em'],[700,580,'C1·C2는 보드 내장 레귤레이션 확인 후 생략 가능','pt']],
+  notes: [{x:30, y:440, w:330, h:120, lines:['모듈 핀맵 확인 필요 (미검증)','ICM-45686 모듈: 핀헤더 핀맵·크기·레귤레이션 미확인','모듈의 레귤레이터/레벨 변환 유무와 SPI·I2C 지원 확인 후 3V3 직결 여부 결정','GPIO10–13, GPIO4 배정은 예시 (모듈 핀맵 확인 필요)','배선 ≤ 10 cm, SPI 4–8 MHz 목표']}],
+  tb: ['ELF VR · 시트 A', '센서 허브 — ESP32-S3 mini + ICM-45686 모듈', 'r1 (가상 설계, 미검증)']
 };
 
 const SHEET_B = {
@@ -494,7 +518,7 @@ const SHEET_B = {
       [330,380,'USB-A #1 → 센서 허브','l'],[330,410,'USB-A #2 → Phase 2 허브','l'],
       [630,350,'HDMI OUT','r'],[630,430,'GPIO (핀 미정)','r'],[630,460,'5V 헤더 → FAN+','r'],[630,480,'GND 헤더 → FAN−','r'],
       [360,550,'','b'],[430,550,'','b'],[500,550,'','b']]},
-    {x:30, y:330, w:170, h:100, t:'센서 허브 (시트 A)', s:'ESP32-S3 + EV_ICM-45686', c:'p-acc', p:[[200,380,'USB','r']]},
+    {x:30, y:330, w:170, h:100, t:'센서 허브 (시트 A)', s:'ESP32-S3 + ICM-45686 모듈', c:'p-acc', p:[[200,380,'USB','r']]},
     {x:30, y:444, w:130, h:44, t:'OV9281 #1', s:'USB 글로벌 셔터', c:'p-vio', p:[[160,466,'','r']]},
     {x:30, y:498, w:130, h:44, t:'OV9281 #2', s:'USB 글로벌 셔터', c:'p-vio', p:[[160,520,'','r']]},
     {x:30, y:552, w:130, h:44, t:'OV9281 #3', s:'USB 글로벌 셔터', c:'p-vio', p:[[160,574,'','r']]},
@@ -545,7 +569,7 @@ const SHEET_B = {
 };
 
 const SHEET_C = {
-  title: '시트 C — 컨트롤러 1개 (ESP32-S3 mini + EV_ICM-45686, ×2 동일)', w: 1000, h: 690,
+  title: '시트 C — 컨트롤러 1개 (ESP32-S3 mini + ICM-45686 모듈, ×2 동일)', w: 1000, h: 690,
   legend: [['bat','배터리 3.7 V',''],['pwr','3V3 전원',''],['gnd','GND',''],['data','ADC · GPIO · SPI',''],['data','BLE (점선)',' dash']],
   blocks: [
     {x:30, y:120, w:200, h:110, t:'썸스틱 (아날로그 2축)', s:'X·Y ADC + 누름 스위치 (예시)', c:'p-blu', p:[[230,184,'X','r'],[230,204,'Y','r'],[230,224,'SW','r']]},
@@ -556,7 +580,7 @@ const SHEET_C = {
       [630,190,'BLE ↔ SBC','r'],[630,282,'GPIO10 · CS','r'],[630,306,'GPIO11 · MOSI','r'],[630,330,'GPIO12 · SCLK','r'],[630,354,'GPIO13 · MISO','r'],[630,378,'GPIO4 · INT1','r'],[630,402,'3V3','r'],[630,426,'GND','r'],
       [440,470,'','b'],[500,470,'','b']]},
     {x:680, y:160, w:260, h:60, t:'헤드셋 SBC (BLE 중앙)', s:'연결 간격 ≤ 7.5 ms · ≤ 250 Hz', c:'p-acc', p:[[680,190,'','l']]},
-    {x:680, y:230, w:240, h:200, t:'EV_ICM-45686 평가 보드', s:'치수 미확인 · SPI · 핀맵 확인', c:'p-blu', p:[
+    {x:680, y:230, w:240, h:200, t:'ICM-45686 모듈 (핀헤더형)', s:'치수 미확인 · SPI · 모듈 핀맵 확인 필요', c:'p-blu', p:[
       [680,282,'CS','l'],[680,306,'SDI (MOSI)','l'],[680,330,'SCLK','l'],[680,354,'SDO (MISO)','l'],[680,378,'INT1','l'],[680,402,'VDD','l'],[680,426,'GND','l']]},
     {x:730, y:440, w:100, h:40, t:'C1 100 nF', sm:true, c:'', p:[[730,440,'','t'],[730,480,'','b']]},
     {x:850, y:440, w:100, h:40, t:'C2 1 µF', sm:true, c:'', p:[[850,440,'','t'],[850,480,'','b']]},
@@ -593,7 +617,7 @@ const SHEET_C = {
     {c:'gnd', p:[[500,470],[500,486]], f:[506,484,'GND']}
   ],
   texts: [],
-  notes: [{x:680, y:512, w:290, h:86, lines:['구매 전 보드 회로도·핀맵 확인 (미검증)','LiPo 말기 3.2 V: LDO로는 3.3 V 유지 불가','→ 벅-부스트 또는 저드롭 레귤레이터 검증','BLE 방향 값 ≤ 250 Hz, 원시 샘플은 저속 옵션']}],
+  notes: [{x:680, y:512, w:290, h:86, lines:['모듈 핀맵 확인 필요 (미검증)','LiPo 말기 3.2 V: LDO로는 3.3 V 유지 불가','→ 벅-부스트 또는 저드롭 레귤레이터 검증','BLE 방향 값 ≤ 250 Hz, 원시 샘플은 저속 옵션']}],
   tb: ['ELF VR · 시트 C', '컨트롤러 1개 (×2 동일 회로)', 'r1 (가상 설계, 미검증)']
 };
 
@@ -693,9 +717,9 @@ document.getElementById('sheetC').innerHTML = renderSheet(SHEET_C);
   const mid = Math.round((total.lo + total.hi) / 2);
   const rows = [
     ['헤드셋 본체 (셸·패널·IMU·센서 허브·SBC·전원·기타)', krwRange(head.lo, head.hi), '전체 합계에 포함'],
-    ['컨트롤러 ×2 (1개 ₩56,000–98,000)', krwRange(ctrl.lo, ctrl.hi), '각 컨트롤러에 EV_ICM-45686 포함'],
+    ['컨트롤러 ×2 (1개 ₩41,000–50,000)', krwRange(ctrl.lo, ctrl.hi), '각 컨트롤러에 ICM-45686 모듈 포함'],
     ['USB-C 데이터 케이블', krwRange(cable.lo, cable.hi), '유선 테더 모드 전용'],
-    ['<strong>합계 (Phase 1, r1)</strong>', '<strong>'+krwRange(total.lo, total.hi)+'</strong>', '<strong>목표 ₩250,000–299,999 미달 · 예산 재확정 필요</strong>. 최저가 합계도 ₩299,999 상한 초과'],
+    ['<strong>합계 (Phase 1, r1)</strong>', '<strong>'+krwRange(total.lo, total.hi)+'</strong>', '<strong>목표 ₩250,000–299,999 미달 · 예산 재확정 필요</strong>. 최저가 기준 목표 상한보다 ₩27,001 높음'],
     ['구간 중앙값 (하한·상한 평균)', fmtKrw(mid), '실제 기대치 참고'],
     ['Phase 2 카메라 ×4 (예산 밖)', krwRange(p2.lo, p2.hi), '별도 라인, 전체 합계에서 제외']
   ];
@@ -888,7 +912,7 @@ function buildScene(){
   const esp = mkPart('esp', 0, [75, 80, 12], [0, 1, 0], 30);
   addBox(esp, [25, 1.5, 19], [75, 80, 12], mkMat(MAT.pcb));
 
-  // EV_ICM-45686 평가 보드 (치수 미확인, 25×25×3 mm 가정, 프린트 스탠드오프 위)
+  // ICM-45686 모듈 (핀헤더형, 치수 미확인, 25×25×3 mm 가정, 프린트 스탠드오프 위)
   const imu = mkPart('imu', 0, [75, 83.5, 38], [0, 1, 0], 35);
   addBox(imu, [25, 3, 25], [75, 83.5, 38], mkMat(MAT.blue));
   [[-10, -10], [10, -10], [-10, 10], [10, 10]].forEach(d => {
@@ -991,7 +1015,7 @@ function buildScene(){
     {id: 'panel', text: 'LCD 패널', ph: 0, pos: () => partPos('panel')},
     {id: 'driver', text: '드라이버', ph: 0, pos: () => partPos('driver')},
     {id: 'esp', text: 'ESP32-S3', ph: 0, pos: () => partPos('esp')},
-    {id: 'imu', text: 'IMU (EV 보드)', ph: 0, pos: () => partPos('imu')},
+    {id: 'imu', text: 'ICM-45686 모듈', ph: 0, pos: () => partPos('imu')},
     {id: 'foam', text: '얼굴 패드', ph: 0, pos: () => partPos('foam')},
     {id: 'strap', text: '스트랩', ph: 0, pos: () => partPos('strap')},
     {id: 'cable_pc', text: 'PC 연결 (USB-C)', ph: 0, pos: () => PCPT.clone()},
@@ -1121,9 +1145,9 @@ function weightText(part){
 function priceText(part){
   if (part.krw){
     const q = qtyOf(part);
-    return krwRange(part.krw[0], part.krw[1]) + (q > 1 ? ' (단가, ×' + q + ' 합계 ' + krwRange(part.krw[0]*q, part.krw[1]*q) + ')' : '') + ' · 대략치';
+    return krwRange(part.krw[0], part.krw[1]) + (q > 1 ? ' (단가, ×' + q + ' 합계 ' + krwRange(part.krw[0]*q, part.krw[1]*q) + ')' : '') + ' · ' + (part.priceNote || '대략치');
   }
-  if (part.id === 'ctrl') return '구성 행 합계 참조 (1개 ₩56,000–98,000)';
+  if (part.id === 'ctrl') return '구성 행 합계 참조 (1개 ₩41,000–50,000)';
   return part.note ? '포함: ' + part.note : '—';
 }
 function selectPart(id){
