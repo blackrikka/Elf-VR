@@ -48,8 +48,12 @@ typedef double eskf_cov_t;
 typedef struct {
     float gyro_noise_density;     /* rad/s/sqrt(Hz)                        */
     float gyro_bias_random_walk;  /* rad/s/sqrt(s)                         */
-    float accel_noise_std;        /* g, std of one accel sample            */
+    float accel_noise_quiet;      /* g, accel std while the head is quiet  */
+    float accel_noise_moving;     /* g, accel std otherwise                */
     float accel_gate_g;           /* reject accel if | |a| - 1g | > gate   */
+    float quiet_gyro_rad_s;       /* quiet: | w - b | below this ...        */
+    float quiet_accel_tol_g;      /* ... and | |a| - 1g | below this ...    */
+    float quiet_hold_s;           /* ... for at least this long            */
     float init_attitude_std_rad;  /* 1-sigma prior, attitude (all axes)    */
     float init_bias_std_rad_s;    /* 1-sigma prior, gyro bias              */
 } eskf_cfg_t;
@@ -64,6 +68,8 @@ typedef struct {
     uint32_t accel_updates;       /* accepted accelerometer updates         */
     uint32_t accel_rejects;       /* accel updates removed by the gate      */
     uint32_t divergences;         /* guard trips since init                 */
+    float quiet_run_s;            /* time the head has been quiet (s)       */
+    uint8_t accel_norm_ok;        /* last accel sample had | |a|-1g | small */
 } eskf_t;
 
 /* Stationary-average accumulator for boot calibration. */
@@ -105,7 +111,10 @@ void eskf_predict(eskf_t *e, const float gyro_rad_s[3], float dt);
  * bias are constrained, see eskf.c). Returns 1 if applied, 0 if gated/skipped. */
 int eskf_update_accel(eskf_t *e, const float accel_g[3]);
 
-/* Absolute yaw update (magnetometer / camera SLAM). yaw in rad, ZYX convention.
+/* Absolute yaw update (magnetometer / camera SLAM). yaw_meas_rad is the world
+ * yaw of the attitude, defined as 2*atan2(q_z, q_w) of the swing-twist
+ * decomposition q = twist_z (x) swing (see eskf.c). This is the same function
+ * the filter uses for its residual, so roll/pitch do not contaminate it.
  * Returns 1 if applied, 0 if skipped. */
 int eskf_update_yaw(eskf_t *e, float yaw_meas_rad, float yaw_std_rad);
 

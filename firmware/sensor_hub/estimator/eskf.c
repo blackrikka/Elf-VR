@@ -355,8 +355,14 @@ eskf_cfg_t eskf_cfg_icm45686_default(void)
     eskf_cfg_t c;
     c.gyro_noise_density    = 3.8e-3f * ESKF_DEG2RAD;   /* 3.8 mdps/sqrt(Hz) */
     c.gyro_bias_random_walk = 1e-5f;                    /* tuning value     */
-    c.accel_noise_std       = 70e-6f * sqrtf(200.0f);   /* 70 ug/sqrt(Hz)@200 Hz */
+    /* Accel noise: quiet value = datasheet-scale noise, inflated to 0.01 g
+     * (tuning value). Moving value (0.2 g) absorbs linear acceleration. */
+    c.accel_noise_quiet     = 0.01f;
+    c.accel_noise_moving    = 0.2f;
     c.accel_gate_g          = 0.1f;
+    c.quiet_gyro_rad_s      = 3.0f * ESKF_DEG2RAD;
+    c.quiet_accel_tol_g     = 0.02f;
+    c.quiet_hold_s          = 0.25f;
     c.init_attitude_std_rad = 20.0f * ESKF_DEG2RAD;
     c.init_bias_std_rad_s   = 2.0f * ESKF_DEG2RAD;
     return c;
@@ -457,6 +463,16 @@ void eskf_predict(eskf_t *e, const float gyro_rad_s[3], float dt)
     w[0] = gyro_rad_s[0] - e->b[0];
     w[1] = gyro_rad_s[1] - e->b[1];
     w[2] = gyro_rad_s[2] - e->b[2];
+
+    /* Quiet detector: gyro below threshold and accel norm close to 1 g
+     * (accel_norm_ok comes from the last accel sample). */
+    if (sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]) < e->cfg.quiet_gyro_rad_s &&
+        e->accel_norm_ok) {
+        e->quiet_run_s += dt;
+    } else {
+        e->quiet_run_s = 0.0f;
+    }
+
     rv[0] = w[0] * dt; rv[1] = w[1] * dt; rv[2] = w[2] * dt;
     quat_exp(rv, dq);
     quat_mul(e->q, dq, qn);
@@ -521,6 +537,7 @@ int eskf_update_accel(eskf_t *e, const float a[3])
 
     n = (cov)sqrt((double)a[0] * (double)a[0] + (double)a[1] * (double)a[1] +
                   (double)a[2] * (double)a[2]);
+    e->accel_norm_ok = (fabs((double)(n - 1)) <= (double)e->cfg.quiet_accel_tol_g) ? 1 : 0;
     if (!(n >= 1e-3) || fabs((double)(n - 1)) > e->cfg.accel_gate_g) {
         e->accel_rejects++;
         return 0;
@@ -541,7 +558,10 @@ int eskf_update_accel(eskf_t *e, const float a[3])
         H[i][3] = 0; H[i][4] = 0; H[i][5] = 0;
     }
 
-    sn = (cov)e->cfg.accel_noise_std / n;
+    /* Adaptive accel noise: quiet value only after the quiet hold time. */
+    sn = (e->quiet_run_s >= e->cfg.quiet_hold_s) ? (cov)e->cfg.accel_noise_quiet
+                                                 : (cov)e->cfg.accel_noise_moving;
+    sn = sn / n;
     r2 = sn * sn;
     Rd[0] = r2; Rd[1] = r2; Rd[2] = r2;
 
@@ -552,14 +572,16 @@ int eskf_update_accel(eskf_t *e, const float a[3])
 
 int eskf_update_yaw(eskf_t *e, float yaw_meas_rad, float yaw_std_rad)
 {
-    cov R[3][3], H[3][6], Rd[3], y[3], hb[3] = {0, 0, 0};
+    cov H[3][6], Rd[3], y[3], hb[3] = {0, 0, 0};
     double yaw_est, innov;
     int i;
 
     if (!e->valid) return 0;
 
-    rot_matrix(e->q, R);
-    yaw_est = atan2((double)R[1][0], (double)R[0][0]);
+    /* Swing-twist world yaw: q = twist_z (x) swing, twist = normalize(w,0,0,z).
+     * Equals the rotation about world z; the same function defines the
+     * measurement (see eskf.h). Not the ZYX Euler yaw, which tilt changes. */
+    yaw_est = 2.0 * atan2((double)e->q[3], (double)e->q[0]);
     innov = (double)yaw_meas_rad - yaw_est;
     innov = atan2(sin(innov), cos(innov));       /* wrap to (-pi, pi] */
 
