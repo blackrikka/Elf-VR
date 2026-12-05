@@ -1,39 +1,57 @@
 /*
  * eskf.c - Error-State Kalman Filter for head orientation (see eskf.h).
  *
- * Equations
- * ---------
- * Nominal state:  q (attitude, body->world), b (gyro bias).
- * Error state:    x = [dtheta; db], dtheta in the body frame (right perturbation):
- *                   q_true = q (x) exp(dtheta),  b_true = b + db
+ * ---------------------------------------------------------------------------
+ * Model (world-frame / left error)
+ * ---------------------------------------------------------------------------
+ *   q_true = exp(dtheta) (x) q,   b_true = b + db
+ *   nominal:  q (x) exp(w dt) with w = w_m - b (body rate, right multiplication)
+ *   error x = [dtheta (world axes), db (body)], P = 6x6 covariance.
  *
- * Predict (gyro sample w_m, step dt):
- *   w     = w_m - b
- *   q    <- q (x) exp(w dt)                      (exp: rotation vector -> quat)
- *   F     = [ I - [w]x dt   -I dt ]
- *           [ 0              I    ]
- *   P    <- F P F^T + Q,   Q = diag(sigma_g^2 dt I3, sigma_bg^2 dt I3)
+ * Predict (gyro sample w_m, step dt, R = R(q) before the step):
+ *   q        <- q (x) exp((w_m - b) dt)
+ *   dtheta_{k+1} = dtheta_k - R_k db_k dt           (no [w]x term: F_thth = I)
+ *   db_{k+1}     = db_k                             (random walk in Q)
+ *   F = [ I   M ]   with M = -R dt        (sparse: only the coupling block)
+ *       [ 0   I ]
+ *   P <- F P F^T + Q,  Q = diag(sg^2 dt I, sbg^2 dt I)
+ *   Explicit block form (X = M Pbt, T = M Pbb, all from the OLD P):
+ *     Ptt += X + X^T + T M^T,   Ptb += T,   Pbb unchanged
  *
- * Accel update (accel sample a, |a| in g):
- *   gate:  reject if | |a| - 1 | > accel_gate_g
- *   z      = a / |a|                             (measured gravity direction)
- *   h(q)   = R^T e3 = third row of R(q)          (predicted, body frame)
- *   y      = z - h
- *   H      = [ [h]x  0 ]                          (dh/d dtheta = [h]x, no bias term)
- *   R_meas = (sigma_a / |a|)^2 I3
- * Yaw update (scalar, world yaw psi = atan2(u_y, u_x), u = R e1):
- *   y      = wrap(psi_meas - psi(q))
- *   H      = [ (e1 x v)^T  0 ],  v = R^T g,  g = (-u_y, u_x, 0) / (u_x^2 + u_y^2)
- *   R_meas = yaw_std^2
+ * Accelerometer update (z = a/|a|, h = R^T e3 = third row of R):
+ *   measurement noise R_m = (sigma_a / |a|)^2 I3
+ *   y = z - h
+ *   H = [ Rt [e3]x   0 ]  -> H_theta[i][0] = R[1][i], H_theta[i][1] = -R[0][i],
+ *                            H_theta[i][2] = 0.  Column 2 (world z) is zero:
+ *                            a rotation about world z leaves gravity unchanged.
+ *   Constraints applied to the gain before the update (see below):
+ *     (1) K row for dtheta_z (world yaw) is zeroed. It is unobservable from
+ *         gravity, so an accel update must never move yaw. Only the observed
+ *         tilt components of the gain are kept.
+ *     (2) The bias update is projected orthogonal to h (body gravity):
+ *         K_b <- (I - h h^T) K_b. The along-gravity bias component is
+ *         unobservable with an accelerometer, since a body-z gyro bias about
+ *         the gravity axis is equivalent to a world yaw drift.
+ *   The gain K' = Pi K (Pi = projector above) is used in the Joseph form,
+ *   so P stays positive semidefinite for any K'.
  *
- * Both measurement updates share kf_update():
- *   S = H P H^T + R,  K = P H^T S^-1,  dx = K y
- *   P <- (I - K H) P (I - K H)^T + K R K^T          (Joseph form)
- *   q <- q (x) exp(dtheta),  b <- b + db            (inject)
- *   P <- G P G^T,  G = blkdiag(I - [dtheta]x / 2, I) (error-state reset)
+ * Yaw update (absolute heading): yaw(exp(e) q) = yaw(q) + e_z exactly, so
+ *   H = [0 0 1 | 0 0 0],  y = wrap(psi_meas - psi(q)).
+ *   This update is NOT constrained: it is the only measurement that makes yaw
+ *   and the along-gravity bias observable.
  *
- * The Jacobian signs were checked against finite differences of
- * h(q (x) exp(eps)) and psi(q (x) exp(eps)); see tools/eskf_sim.py.
+ * Joseph update:  P <- (I - K H) P (I - K H)^T + K R K^T
+ * Injection:      q <- exp(dtheta) (x) q,   b <- b + db
+ * Reset (left error, after injection): delta_new = (I + [dtheta]x / 2) delta - dtheta
+ *   so P_tt <- G P_tt G^T, P_tb <- G P_tb with G = I + [dtheta]x / 2.
+ *
+ * Numerics: P, K, S and all products are cov-precision (double by default).
+ * Diagonal of P is floored at 1e-14 and capped at the prior after every
+ * update. Divergence guard: NaN/inf, |b| > 5 dps, or non-positive diag(P)
+ * sets valid = 0 (the caller re-runs boot calibration).
+ *
+ * Signs are checked numerically by tools/eskf_sim.py (accel and yaw updates
+ * drive the error to zero in the scratch test used during development).
  */
 
 #include "eskf.h"
@@ -41,13 +59,14 @@
 #include <math.h>
 #include <string.h>
 
-/* ---------------------------------------------------------------- helpers */
+typedef eskf_cov_t cov;
 
-static float wrap_pi(float a)
-{
-    /* Maps any angle to (-pi, pi]. */
-    return atan2f(sinf(a), cosf(a));
-}
+#define BIAS_LIMIT_RAD_S   (5.0f * ESKF_DEG2RAD)
+#define BOOT_CAL_STD_RAD_S (0.1f * ESKF_DEG2RAD)
+#define BOOT_CAL_ACCEL_TOL_G 0.05
+#define P_DIAG_FLOOR ((cov)1e-14)
+
+/* ------------------------------------------------------------- quaternions */
 
 static void quat_mul(const float a[4], const float b[4], float out[4])
 {
@@ -69,7 +88,7 @@ static void quat_normalize(float q[4])
 
 static void quat_exp(const float rv[3], float q[4])
 {
-    /* exp(rv): rotation vector (axis * angle) to unit quaternion. */
+    /* exp(rv): rotation vector to unit quaternion. */
     float theta = sqrtf(rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]);
     if (theta < 1e-6f) {
         q[0] = 1.0f;
@@ -87,14 +106,6 @@ static void quat_exp(const float rv[3], float q[4])
     }
 }
 
-static void skew(const float v[3], float S[3][3])
-{
-    /* [v]x such that [v]x u = v x u. */
-    S[0][0] = 0.0f;  S[0][1] = -v[2]; S[0][2] =  v[1];
-    S[1][0] = v[2];  S[1][1] = 0.0f;  S[1][2] = -v[0];
-    S[2][0] = -v[1]; S[2][1] = v[0];  S[2][2] = 0.0f;
-}
-
 static void euler_to_quat(float roll, float pitch, float yaw, float q[4])
 {
     /* ZYX intrinsic: q = qz(yaw) (x) qy(pitch) (x) qx(roll). */
@@ -105,150 +116,157 @@ static void euler_to_quat(float roll, float pitch, float yaw, float q[4])
     q[1] = sr * cp * cy - cr * sp * sy;
     q[2] = cr * sp * cy + sr * cp * sy;
     q[3] = cr * cp * sy - sr * sp * cy;
+    quat_normalize(q);
 }
 
-static void gravity_body(const float q[4], float h[3])
+static void rot_matrix(const float q[4], cov R[3][3])
 {
-    /* h = R^T e3 = third row of R(q). Equals body-frame up when at rest. */
-    float w = q[0], x = q[1], y = q[2], z = q[3];
-    h[0] = 2.0f * (x * z - w * y);
-    h[1] = 2.0f * (y * z + w * x);
-    h[2] = 1.0f - 2.0f * (x * x + y * y);
+    /* Body->world rotation matrix R(q). */
+    cov w = q[0], x = q[1], y = q[2], z = q[3];
+    R[0][0] = 1 - 2 * (y * y + z * z);
+    R[0][1] = 2 * (x * y - w * z);
+    R[0][2] = 2 * (x * z + w * y);
+    R[1][0] = 2 * (x * y + w * z);
+    R[1][1] = 1 - 2 * (x * x + z * z);
+    R[1][2] = 2 * (y * z - w * x);
+    R[2][0] = 2 * (x * z - w * y);
+    R[2][1] = 2 * (y * z + w * x);
+    R[2][2] = 1 - 2 * (x * x + y * y);
 }
 
-/* 6x6 helpers. Outputs must not alias inputs. */
-static void mat6_mul(float A[6][6], float B[6][6], float C[6][6])
-{
-    int i, j, k;
-    for (i = 0; i < 6; i++) {
-        for (j = 0; j < 6; j++) {
-            float s = 0.0f;
-            for (k = 0; k < 6; k++) s += A[i][k] * B[k][j];
-            C[i][j] = s;
-        }
-    }
-}
+/* --------------------------------------------------------- small matrices */
 
-static void mat6_mul_abt(float A[6][6], float B[6][6], float C[6][6])
+static int inv_small(int m, cov A[3][3], cov Ai[3][3])
 {
-    /* C = A * B^T */
-    int i, j, k;
-    for (i = 0; i < 6; i++) {
-        for (j = 0; j < 6; j++) {
-            float s = 0.0f;
-            for (k = 0; k < 6; k++) s += A[i][k] * B[j][k];
-            C[i][j] = s;
-        }
-    }
-}
-
-static void mat6_symmetrize(float P[6][6])
-{
-    int i, j;
-    for (i = 0; i < 6; i++) {
-        for (j = i + 1; j < 6; j++) {
-            float s = 0.5f * (P[i][j] + P[j][i]);
-            P[i][j] = s;
-            P[j][i] = s;
-        }
-    }
-}
-
-/* Inverse of an m x m matrix (m <= 3) by Gauss-Jordan with partial pivoting.
- * Returns 0 if the matrix is singular. */
-static int inv_small(int m, float A[3][3], float Ai[3][3])
-{
-    float a[3][6];
+    /* Gauss-Jordan with partial pivoting, m <= 3. Returns 0 if singular. */
+    cov a[3][6];
     int r, c, k;
 
     for (r = 0; r < m; r++) {
         for (c = 0; c < m; c++) {
             a[r][c] = A[r][c];
-            a[r][m + c] = (r == c) ? 1.0f : 0.0f;
+            a[r][m + c] = (r == c) ? (cov)1 : (cov)0;
         }
     }
-
     for (c = 0; c < m; c++) {
         int p = c;
-        float tmp;
-        float piv;
+        cov piv;
         for (r = c + 1; r < m; r++) {
-            if (fabsf(a[r][c]) > fabsf(a[p][c])) p = r;
+            if (fabs((double)a[r][c]) > fabs((double)a[p][c])) p = r;
         }
-        if (fabsf(a[p][c]) < 1e-20f) return 0;
+        if (!(fabs((double)a[p][c]) > 0.0)) return 0;
         if (p != c) {
             for (k = 0; k < 2 * m; k++) {
-                tmp = a[c][k]; a[c][k] = a[p][k]; a[p][k] = tmp;
+                cov t = a[c][k]; a[c][k] = a[p][k]; a[p][k] = t;
             }
         }
-        piv = 1.0f / a[c][c];
+        piv = 1 / a[c][c];
         for (k = 0; k < 2 * m; k++) a[c][k] *= piv;
         for (r = 0; r < m; r++) {
             if (r != c) {
-                float f = a[r][c];
+                cov f = a[r][c];
                 for (k = 0; k < 2 * m; k++) a[r][k] -= f * a[c][k];
             }
         }
     }
-
     for (r = 0; r < m; r++) {
         for (c = 0; c < m; c++) Ai[r][c] = a[r][m + c];
     }
     return 1;
 }
 
-/* Shared measurement update for m scalar-decoupled measurements (m <= 3).
- * H: m x 6 Jacobian w.r.t. [dtheta, db]; Rd: diagonal of R; y: innovation. */
-static void kf_update(eskf_t *e, int m, float H[3][6],
-                      float Rd[3], float y[3])
+static void p_symmetrize_clamp(eskf_t *e)
 {
-    float PHt[6][3];
-    float S[3][3];
-    float Si[3][3];
-    float K[6][3];
-    float dx[6];
-    float A[6][6];
-    float AP[6][6];
-    float Pn[6][6];
-    float G[6][6];
-    float Gs[6][6];
-    float dth[3];
-    float dq[4];
-    float qn[4];
-    float Sk[3][3];
+    int i, j;
+    for (i = 0; i < 6; i++) {
+        for (j = i + 1; j < 6; j++) {
+            cov s = (cov)0.5 * (e->P[i][j] + e->P[j][i]);
+            e->P[i][j] = s;
+            e->P[j][i] = s;
+        }
+    }
+    for (i = 0; i < 6; i++) {
+        if (!(e->P[i][i] >= P_DIAG_FLOOR)) e->P[i][i] = P_DIAG_FLOOR;
+        if (e->P[i][i] > e->P0[i]) e->P[i][i] = e->P0[i];
+    }
+}
+
+/* Divergence guard. Trips on NaN/inf, |b| > 5 dps, or non-positive diag(P). */
+static void health_check(eskf_t *e)
+{
+    int bad = 0;
+    int i;
+    double bn2 = 0.0;
+    for (i = 0; i < 4; i++) if (!isfinite((double)e->q[i])) bad = 1;
+    for (i = 0; i < 3; i++) {
+        if (!isfinite((double)e->b[i])) bad = 1;
+        bn2 += (double)e->b[i] * (double)e->b[i];
+    }
+    for (i = 0; i < 6; i++) {
+        if (!(e->P[i][i] > 0)) bad = 1;
+    }
+    if (bn2 > (double)BIAS_LIMIT_RAD_S * (double)BIAS_LIMIT_RAD_S) bad = 1;
+    if (bad) {
+        e->valid = 0;
+        e->divergences++;
+    }
+}
+
+/* Shared measurement update, m <= 3 scalar-coupled rows.
+ *   constrain != 0: apply the accel gain constraints (world-yaw row zeroed,
+ *                   bias gain projected orthogonal to hb).
+ */
+static void kf_update(eskf_t *e, int m, cov H[3][6], const cov Rd[3],
+                      const cov y[3], int constrain, const cov hb[3])
+{
+    cov PHt[6][3], S[3][3], Si[3][3], K[6][3];
+    cov dx[6], A[6][6], AP[6][6], Pn[6][6];
+    cov G[3][3], Gt[3][3];
+    cov Ptt[3][3], Ptb[3][3];
+    float dth[3], dq[4], qn[4];
     int i, j, k, l;
 
-    /* PHt = P H^T (6 x m) */
+    /* PHt = P H^T */
     for (i = 0; i < 6; i++) {
         for (j = 0; j < m; j++) {
-            float s = 0.0f;
+            cov s = 0;
             for (k = 0; k < 6; k++) s += e->P[i][k] * H[j][k];
             PHt[i][j] = s;
         }
     }
-
-    /* S = H P H^T + R (m x m) */
+    /* S = H P H^T + R */
     for (j = 0; j < m; j++) {
         for (l = 0; l < m; l++) {
-            float s = 0.0f;
+            cov s = 0;
             for (k = 0; k < 6; k++) s += H[j][k] * PHt[k][l];
-            S[j][l] = s + ((j == l) ? Rd[j] : 0.0f);
+            S[j][l] = s + ((j == l) ? Rd[j] : (cov)0);
         }
     }
     if (!inv_small(m, S, Si)) return;
 
-    /* K = P H^T S^-1 (6 x m) */
+    /* K = P H^T S^-1 */
     for (i = 0; i < 6; i++) {
         for (j = 0; j < m; j++) {
-            float s = 0.0f;
+            cov s = 0;
             for (l = 0; l < m; l++) s += PHt[i][l] * Si[l][j];
             K[i][j] = s;
         }
     }
 
-    /* State correction dx = K y */
+    if (constrain) {
+        /* (1) world-yaw row of the attitude gain is zero. */
+        for (j = 0; j < m; j++) K[2][j] = 0;
+        /* (2) bias gain projected orthogonal to the body gravity direction. */
+        for (j = 0; j < m; j++) {
+            cov s = 0;
+            for (i = 0; i < 3; i++) s += hb[i] * K[3 + i][j];
+            for (i = 0; i < 3; i++) K[3 + i][j] -= hb[i] * s;
+        }
+    }
+
+    /* dx = K y */
     for (i = 0; i < 6; i++) {
-        float s = 0.0f;
+        cov s = 0;
         for (j = 0; j < m; j++) s += K[i][j] * y[j];
         dx[i] = s;
     }
@@ -256,57 +274,88 @@ static void kf_update(eskf_t *e, int m, float H[3][6],
     /* Joseph form: P = A P A^T + K R K^T,  A = I - K H */
     for (i = 0; i < 6; i++) {
         for (k = 0; k < 6; k++) {
-            float s = (i == k) ? 1.0f : 0.0f;
+            cov s = (i == k) ? (cov)1 : (cov)0;
             for (j = 0; j < m; j++) s -= K[i][j] * H[j][k];
             A[i][k] = s;
         }
     }
-    mat6_mul(A, e->P, AP);
-    mat6_mul_abt(AP, A, Pn);
     for (i = 0; i < 6; i++) {
         for (k = 0; k < 6; k++) {
-            float s = 0.0f;
+            cov s = 0;
+            for (l = 0; l < 6; l++) s += A[i][l] * e->P[l][k];
+            AP[i][k] = s;
+        }
+    }
+    for (i = 0; i < 6; i++) {
+        for (k = 0; k < 6; k++) {
+            cov s = 0;
+            for (l = 0; l < 6; l++) s += AP[i][l] * A[k][l];
+            Pn[i][k] = s;
+        }
+    }
+    for (i = 0; i < 6; i++) {
+        for (k = 0; k < 6; k++) {
+            cov s = 0;
             for (j = 0; j < m; j++) s += K[i][j] * Rd[j] * K[k][j];
             Pn[i][k] += s;
         }
     }
+    memcpy(e->P, Pn, sizeof(Pn));
 
-    /* Inject the error state into the nominal state. */
-    dth[0] = dx[0]; dth[1] = dx[1]; dth[2] = dx[2];
+    /* Inject: q <- exp(dtheta) (x) q (left, world-frame error), b <- b + db */
+    dth[0] = (float)dx[0];
+    dth[1] = (float)dx[1];
+    dth[2] = (float)dx[2];
     quat_exp(dth, dq);
-    quat_mul(e->q, dq, qn);
+    quat_mul(dq, e->q, qn);
     quat_normalize(qn);
     memcpy(e->q, qn, sizeof(qn));
-    e->b[0] += dx[3];
-    e->b[1] += dx[4];
-    e->b[2] += dx[5];
+    e->b[0] += (float)dx[3];
+    e->b[1] += (float)dx[4];
+    e->b[2] += (float)dx[5];
 
-    /* Error-state reset: G = I - [dtheta]x / 2 on the attitude block.
-     * P <- G P G^T  (the error is now zero, its covariance is re-expressed). */
-    skew(dth, Sk);
-    for (i = 0; i < 6; i++) {
-        for (k = 0; k < 6; k++) G[i][k] = (i == k) ? 1.0f : 0.0f;
+    /* Reset: G = I + [dtheta]x / 2 on the attitude block (see header comment).
+     * Ptt <- G Ptt G^T,  Ptb <- G Ptb.  Pbb is unchanged. */
+    G[0][0] = 1;            G[0][1] = -(cov)0.5 * dx[2]; G[0][2] = (cov)0.5 * dx[1];
+    G[1][0] = (cov)0.5 * dx[2]; G[1][1] = 1;             G[1][2] = -(cov)0.5 * dx[0];
+    G[2][0] = -(cov)0.5 * dx[1]; G[2][1] = (cov)0.5 * dx[0]; G[2][2] = 1;
+    for (i = 0; i < 3; i++) for (j = 0; j < 3; j++) Gt[j][i] = G[i][j];
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) {
+            cov s = 0;
+            for (k = 0; k < 3; k++) s += G[i][k] * e->P[k][3 + j];
+            Ptb[i][j] = s;
+        }
     }
     for (i = 0; i < 3; i++) {
-        for (k = 0; k < 3; k++) G[i][k] -= 0.5f * Sk[i][k];
+        for (j = 0; j < 3; j++) {
+            cov s = 0;
+            for (k = 0; k < 3; k++) s += G[i][k] * e->P[k][j];
+            Ptt[i][j] = s;
+        }
     }
-    mat6_mul(G, Pn, AP);
-    mat6_mul_abt(AP, G, Gs);
-    memcpy(e->P, Gs, sizeof(Gs));
-    mat6_symmetrize(e->P);
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) {
+            cov s = 0;
+            for (k = 0; k < 3; k++) s += Ptt[i][k] * Gt[k][j];
+            e->P[i][j] = s;
+        }
+        for (j = 0; j < 3; j++) {
+            e->P[i][3 + j] = Ptb[i][j];
+        }
+    }
+    p_symmetrize_clamp(e);
+    health_check(e);
 }
 
-/* ------------------------------------------------------------- public API */
+/* -------------------------------------------------------------- public API */
 
 eskf_cfg_t eskf_cfg_icm45686_default(void)
 {
     eskf_cfg_t c;
-    /* 3.8 mdps/sqrt(Hz) -> rad/s/sqrt(Hz) */
-    c.gyro_noise_density    = 3.8e-3f * ESKF_DEG2RAD;
-    /* Tuning value: random-walk of the gyro bias. */
-    c.gyro_bias_random_walk = 1e-5f;
-    /* 70 ug/sqrt(Hz) at the 200 Hz accel update rate. */
-    c.accel_noise_std       = 70e-6f * sqrtf(200.0f);
+    c.gyro_noise_density    = 3.8e-3f * ESKF_DEG2RAD;   /* 3.8 mdps/sqrt(Hz) */
+    c.gyro_bias_random_walk = 1e-5f;                    /* tuning value     */
+    c.accel_noise_std       = 70e-6f * sqrtf(200.0f);   /* 70 ug/sqrt(Hz)@200 Hz */
     c.accel_gate_g          = 0.1f;
     c.init_attitude_std_rad = 20.0f * ESKF_DEG2RAD;
     c.init_bias_std_rad_s   = 2.0f * ESKF_DEG2RAD;
@@ -316,212 +365,222 @@ eskf_cfg_t eskf_cfg_icm45686_default(void)
 void eskf_init(eskf_t *e, const eskf_cfg_t *cfg)
 {
     int i, j;
-    float pa = cfg->init_attitude_std_rad * cfg->init_attitude_std_rad;
-    float pb = cfg->init_bias_std_rad_s * cfg->init_bias_std_rad_s;
+    cov pa = (cov)cfg->init_attitude_std_rad * (cov)cfg->init_attitude_std_rad;
+    cov pb = (cov)cfg->init_bias_std_rad_s * (cov)cfg->init_bias_std_rad_s;
 
     memset(e, 0, sizeof(*e));
     e->cfg = *cfg;
     e->q[0] = 1.0f;
     for (i = 0; i < 6; i++) {
-        for (j = 0; j < 6; j++) e->P[i][j] = 0.0f;
+        for (j = 0; j < 6; j++) e->P[i][j] = 0;
+        e->P0[i] = (i < 3) ? pa : pb;
+        e->P[i][i] = e->P0[i];
     }
-    for (i = 0; i < 3; i++) {
-        e->P[i][i] = pa;
-        e->P[3 + i][3 + i] = pb;
-    }
+    e->valid = 1;
 }
 
 void eskf_set_bias(eskf_t *e, const float b_rad_s[3], float std_rad_s)
 {
     int i, j;
-    float pb = std_rad_s * std_rad_s;
+    cov pb = (cov)std_rad_s * (cov)std_rad_s;
     for (i = 0; i < 3; i++) {
         e->b[i] = b_rad_s[i];
         for (j = 0; j < 6; j++) {
-            e->P[3 + i][j] = 0.0f;
-            e->P[j][3 + i] = 0.0f;
+            e->P[3 + i][j] = 0;
+            e->P[j][3 + i] = 0;
         }
         e->P[3 + i][3 + i] = pb;
     }
 }
 
-void eskf_init_from_accel(eskf_t *e, const float accel_g[3])
+void eskf_boot_cal_reset(eskf_boot_cal_t *c)
 {
-    /* Inverts a = R^T e3 for ZYX Euler angles with yaw = 0:
-     *   a = (-sin(pitch), sin(roll) cos(pitch), cos(roll) cos(pitch)) */
-    float n = sqrtf(accel_g[0] * accel_g[0] + accel_g[1] * accel_g[1] +
-                    accel_g[2] * accel_g[2]);
+    memset(c, 0, sizeof(*c));
+}
+
+void eskf_boot_cal_add(eskf_boot_cal_t *c, const float gyro_rad_s[3], const float accel_g[3])
+{
+    int i;
+    for (i = 0; i < 3; i++) {
+        c->gsum[i] += gyro_rad_s[i];
+        c->asum[i] += accel_g[i];
+    }
+    c->n++;
+}
+
+int eskf_boot_calibrate(eskf_t *e, const eskf_boot_cal_t *c)
+{
+    double inv, ax, ay, az, amag;
+    float a[3], g[3], q[4];
     float roll, pitch;
-    if (n < 1e-6f) return;
-    roll = atan2f(accel_g[1], accel_g[2]);
-    pitch = atan2f(-accel_g[0],
-                   sqrtf(accel_g[1] * accel_g[1] + accel_g[2] * accel_g[2]));
-    euler_to_quat(roll, pitch, 0.0f, e->q);
-    quat_normalize(e->q);
+    int i, j;
+    cov pbc = (cov)BOOT_CAL_STD_RAD_S * (cov)BOOT_CAL_STD_RAD_S;
+
+    if (c->n < ESKF_BOOT_CAL_MIN_SAMPLES) return -1;
+    inv = 1.0 / (double)c->n;
+    ax = c->asum[0] * inv; ay = c->asum[1] * inv; az = c->asum[2] * inv;
+    amag = sqrt(ax * ax + ay * ay + az * az);
+    if (fabs(amag - 1.0) > BOOT_CAL_ACCEL_TOL_G) return -1;  /* not still */
+
+    /* Attitude from mean gravity (inverse of a = R^T e3 with yaw = 0). */
+    a[0] = (float)ax; a[1] = (float)ay; a[2] = (float)az;
+    roll = atan2f(a[1], a[2]);
+    pitch = atan2f(-a[0], sqrtf(a[1] * a[1] + a[2] * a[2]));
+    euler_to_quat(roll, pitch, 0.0f, q);
+    memcpy(e->q, q, sizeof(q));
+
+    /* Gyro bias = mean gyro reading (stationary: w_m = b_true + noise). */
+    for (i = 0; i < 3; i++) g[i] = (float)(c->gsum[i] * inv);
+    for (i = 0; i < 3; i++) e->b[i] = g[i];
+
+    /* Covariance back to the priors; bias prior tightened to 0.1 dps. */
+    for (i = 0; i < 6; i++) {
+        for (j = 0; j < 6; j++) e->P[i][j] = 0;
+        e->P[i][i] = e->P0[i];
+    }
+    for (i = 3; i < 6; i++) e->P[i][i] = pbc;
+
+    e->valid = 1;
+    return 0;
 }
 
 void eskf_predict(eskf_t *e, const float gyro_rad_s[3], float dt)
 {
-    float w[3];
-    float rv[3];
-    float dq[4];
-    float qn[4];
-    float Sk[3][3];
-    float F[6][6];
-    float T[6][6];
-    float Pn[6][6];
-    float sg2dt, sbg2dt;
-    int i, j;
+    float w[3], rv[3], dq[4], qn[4];
+    cov R[3][3], M[3][3], X[3][3], T[3][3], TT[3][3];
+    cov sg2dt, sbg2dt;
+    int i, j, k;
 
-    if (dt <= 0.0f) return;
+    if (!e->valid || !(dt > 0.0f)) return;
 
+    /* Nominal: q <- q (x) exp((w_m - b) dt)  (body-frame increment) */
     w[0] = gyro_rad_s[0] - e->b[0];
     w[1] = gyro_rad_s[1] - e->b[1];
     w[2] = gyro_rad_s[2] - e->b[2];
-
-    /* Nominal attitude: q <- q (x) exp(w dt) */
-    rv[0] = w[0] * dt;
-    rv[1] = w[1] * dt;
-    rv[2] = w[2] * dt;
+    rv[0] = w[0] * dt; rv[1] = w[1] * dt; rv[2] = w[2] * dt;
     quat_exp(rv, dq);
     quat_mul(e->q, dq, qn);
     quat_normalize(qn);
+
+    /* Covariance: uses R(q) before the nominal step. M = -R dt. */
+    rot_matrix(e->q, R);
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) M[i][j] = -R[i][j] * (cov)dt;
+    }
     memcpy(e->q, qn, sizeof(qn));
 
-    /* Error-state transition F */
-    skew(w, Sk);
-    for (i = 0; i < 6; i++) {
-        for (j = 0; j < 6; j++) F[i][j] = (i == j) ? 1.0f : 0.0f;
-    }
+    /* X = M Pbt  (3x3),  T = M Pbb  (3x3) -- both from the OLD P */
     for (i = 0; i < 3; i++) {
-        for (j = 0; j < 3; j++) F[i][j] -= Sk[i][j] * dt;
-        F[i][3 + i] = -dt;
+        for (j = 0; j < 3; j++) {
+            cov sx = 0, st = 0;
+            for (k = 0; k < 3; k++) {
+                sx += M[i][k] * e->P[3 + k][j];
+                st += M[i][k] * e->P[3 + k][3 + j];
+            }
+            X[i][j] = sx;
+            T[i][j] = st;
+        }
     }
-    /* F is constant in the bias block (rows 3..5 = [0 I]). */
-
-    /* P <- F P F^T + Q */
-    mat6_mul(F, e->P, T);
-    mat6_mul_abt(T, F, Pn);
-
-    sg2dt = e->cfg.gyro_noise_density * e->cfg.gyro_noise_density * dt;
-    sbg2dt = e->cfg.gyro_bias_random_walk * e->cfg.gyro_bias_random_walk * dt;
+    /* TT = T M^T  (= M Pbb M^T) */
     for (i = 0; i < 3; i++) {
-        Pn[i][i] += sg2dt;
-        Pn[3 + i][3 + i] += sbg2dt;
+        for (j = 0; j < 3; j++) {
+            cov s = 0;
+            for (k = 0; k < 3; k++) s += T[i][k] * M[j][k];
+            TT[i][j] = s;
+        }
     }
-    mat6_symmetrize(Pn);
-    memcpy(e->P, Pn, sizeof(Pn));
+    /* Ptt += X + X^T + TT;  Ptb += T;  Pbt = Ptb^T */
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) {
+            e->P[i][j] += X[i][j] + X[j][i] + TT[i][j];
+            e->P[i][3 + j] += T[i][j];
+            e->P[3 + j][i] = e->P[i][3 + j];
+        }
+    }
+
+    /* Process noise (Q = density^2 dt). */
+    sg2dt = (cov)e->cfg.gyro_noise_density * (cov)e->cfg.gyro_noise_density * (cov)dt;
+    sbg2dt = (cov)e->cfg.gyro_bias_random_walk * (cov)e->cfg.gyro_bias_random_walk * (cov)dt;
+    for (i = 0; i < 3; i++) {
+        e->P[i][i] += sg2dt;
+        e->P[3 + i][3 + i] += sbg2dt;
+    }
+
+    p_symmetrize_clamp(e);
+    health_check(e);
 }
 
-int eskf_update_accel(eskf_t *e, const float accel_g[3])
+int eskf_update_accel(eskf_t *e, const float a[3])
 {
-    float n, sn, r2;
-    float z[3], h[3], y[3];
-    float Sk[3][3];
-    float H[3][6];
-    float Rd[3];
-    int i, j;
+    cov n, sn, r2;
+    cov R[3][3], h[3], z[3], y[3], Rd[3];
+    cov H[3][6];
+    int i;
 
-    n = sqrtf(accel_g[0] * accel_g[0] + accel_g[1] * accel_g[1] +
-              accel_g[2] * accel_g[2]);
-    if (n < 1e-3f || fabsf(n - 1.0f) > e->cfg.accel_gate_g) {
+    if (!e->valid) return 0;
+
+    n = (cov)sqrt((double)a[0] * (double)a[0] + (double)a[1] * (double)a[1] +
+                  (double)a[2] * (double)a[2]);
+    if (!(n >= 1e-3) || fabs((double)(n - 1)) > e->cfg.accel_gate_g) {
         e->accel_rejects++;
         return 0;
     }
 
-    z[0] = accel_g[0] / n;
-    z[1] = accel_g[1] / n;
-    z[2] = accel_g[2] / n;
-    gravity_body(e->q, h);
-    y[0] = z[0] - h[0];
-    y[1] = z[1] - h[1];
-    y[2] = z[2] - h[2];
-
-    /* H = [ [h]x  0 ] */
-    skew(h, Sk);
+    rot_matrix(e->q, R);
     for (i = 0; i < 3; i++) {
-        for (j = 0; j < 3; j++) H[i][j] = Sk[i][j];
-        H[i][3] = 0.0f;
-        H[i][4] = 0.0f;
-        H[i][5] = 0.0f;
+        h[i] = R[2][i];                  /* R^T e3 */
+        z[i] = (cov)a[i] / n;
+        y[i] = z[i] - h[i];
     }
 
-    sn = e->cfg.accel_noise_std / n;
-    r2 = sn * sn;
-    Rd[0] = r2;
-    Rd[1] = r2;
-    Rd[2] = r2;
+    /* H_theta = R^T [e3]x; H_bias = 0 */
+    for (i = 0; i < 3; i++) {
+        H[i][0] = R[1][i];
+        H[i][1] = -R[0][i];
+        H[i][2] = 0;
+        H[i][3] = 0; H[i][4] = 0; H[i][5] = 0;
+    }
 
-    kf_update(e, 3, H, Rd, y);
+    sn = (cov)e->cfg.accel_noise_std / n;
+    r2 = sn * sn;
+    Rd[0] = r2; Rd[1] = r2; Rd[2] = r2;
+
+    kf_update(e, 3, H, Rd, y, 1, h);
     e->accel_updates++;
     return 1;
 }
 
 int eskf_update_yaw(eskf_t *e, float yaw_meas_rad, float yaw_std_rad)
 {
-    const float *q = e->q;
-    float w = q[0], x = q[1], y = q[2], z = q[3];
-    float R12, R13, R22, R23, R11, R21;
-    float ux, uy, rho2, g0, g1;
-    float v1, v2;
-    float H[3][6];
-    float Rd[3];
-    float yy[3];
-    float innov;
+    cov R[3][3], H[3][6], Rd[3], y[3], hb[3] = {0, 0, 0};
+    double yaw_est, innov;
     int i;
 
-    /* Rotation entries needed for u = R e1 and v = R^T g. */
-    R11 = 1.0f - 2.0f * (y * y + z * z);
-    R21 = 2.0f * (x * y + w * z);
-    R12 = 2.0f * (x * y - w * z);
-    R22 = 1.0f - 2.0f * (x * x + z * z);
-    R13 = 2.0f * (x * z + w * y);
-    R23 = 2.0f * (y * z - w * x);
+    if (!e->valid) return 0;
 
-    ux = R11;
-    uy = R21;
-    rho2 = ux * ux + uy * uy;
-    if (rho2 < 1e-4f) return 0;  /* yaw undefined: body x nearly vertical */
+    rot_matrix(e->q, R);
+    yaw_est = atan2((double)R[1][0], (double)R[0][0]);
+    innov = (double)yaw_meas_rad - yaw_est;
+    innov = atan2(sin(innov), cos(innov));       /* wrap to (-pi, pi] */
 
-    innov = wrap_pi(yaw_meas_rad - atan2f(uy, ux));
-
-    /* d psi / d u = (-uy, ux, 0) / rho2 =: (g0, g1, 0) */
-    g0 = -uy / rho2;
-    g1 = ux / rho2;
-
-    /* v = R^T g (body frame) */
-    v1 = R12 * g0 + R22 * g1;
-    v2 = R13 * g0 + R23 * g1;
-
-    /* H_theta = (e1 x v)^T = (0, -v2, v1); no bias term. */
-    for (i = 0; i < 6; i++) H[0][i] = 0.0f;
-    H[0][1] = -v2;
-    H[0][2] = v1;
-
-    Rd[0] = yaw_std_rad * yaw_std_rad;
-    Rd[1] = 0.0f;
-    Rd[2] = 0.0f;
-    yy[0] = innov;
-    yy[1] = 0.0f;
-    yy[2] = 0.0f;
-
-    kf_update(e, 1, H, Rd, yy);
+    for (i = 0; i < 6; i++) H[0][i] = 0;
+    H[0][2] = 1;                                  /* world-z error component */
+    Rd[0] = (cov)yaw_std_rad * (cov)yaw_std_rad;
+    Rd[1] = 0; Rd[2] = 0;
+    y[0] = (cov)innov; y[1] = 0; y[2] = 0;
+    /* Only row 0 is used (m = 1). */
+    kf_update(e, 1, H, Rd, y, 0, hb);
     return 1;
 }
 
 void eskf_get_quat(const eskf_t *e, float q[4])
 {
-    q[0] = e->q[0];
-    q[1] = e->q[1];
-    q[2] = e->q[2];
-    q[3] = e->q[3];
+    q[0] = e->q[0]; q[1] = e->q[1]; q[2] = e->q[2]; q[3] = e->q[3];
 }
 
 void eskf_get_bias(const eskf_t *e, float b[3])
 {
-    b[0] = e->b[0];
-    b[1] = e->b[1];
-    b[2] = e->b[2];
+    b[0] = e->b[0]; b[1] = e->b[1]; b[2] = e->b[2];
 }
 
 void eskf_get_euler_deg(const eskf_t *e, float rpy_deg[3])
@@ -533,4 +592,9 @@ void eskf_get_euler_deg(const eskf_t *e, float rpy_deg[3])
     rpy_deg[0] = atan2f(2.0f * (w * x + y * z), 1.0f - 2.0f * (x * x + y * y)) * ESKF_RAD2DEG;
     rpy_deg[1] = asinf(s) * ESKF_RAD2DEG;
     rpy_deg[2] = atan2f(2.0f * (x * y + w * z), 1.0f - 2.0f * (y * y + z * z)) * ESKF_RAD2DEG;
+}
+
+int eskf_is_valid(const eskf_t *e)
+{
+    return e->valid ? 1 : 0;
 }

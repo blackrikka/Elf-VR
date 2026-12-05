@@ -26,8 +26,6 @@
 
 static const char *TAG = "hub";
 
-#define BOOT_CAL_STD_RAD_S   (0.1f * ESKF_DEG2RAD)
-
 typedef enum {
     PHASE_BOOT_CAL = 0,
     PHASE_RUN,
@@ -40,14 +38,14 @@ static void sensor_task(void *arg)
     eskf_t est;
     eskf_cfg_t cfg = eskf_cfg_icm45686_default();
     hub_phase_t phase = PHASE_BOOT_CAL;
-    uint32_t n_cal = 0;
+    eskf_boot_cal_t cal;
     uint32_t n_gyro = 0;
     uint32_t seq = 0;
-    float cal_sum[3] = {0.0f, 0.0f, 0.0f};
     const float dt = 1.0f / (float)HUB_GYRO_ODR_HZ;
 
     (void)arg;
     eskf_init(&est, &cfg);
+    eskf_boot_cal_reset(&cal);
 
     for (;;) {
         uint64_t ts_us;
@@ -71,20 +69,16 @@ static void sensor_task(void *arg)
             n_gyro++;
 
             if (phase == PHASE_BOOT_CAL) {
-                if (n_cal == 0) {
-                    eskf_init_from_accel(&est, accel);
-                }
-                for (i = 0; i < 3; i++) {
-                    cal_sum[i] += gyro[i];
-                }
-                if (++n_cal >= HUB_BOOT_CAL_SAMPLES) {
-                    float mean[3];
-                    for (i = 0; i < 3; i++) {
-                        mean[i] = cal_sum[i] / (float)HUB_BOOT_CAL_SAMPLES;
+                eskf_boot_cal_add(&cal, gyro, accel);
+                if (cal.n >= HUB_BOOT_CAL_SAMPLES) {
+                    /* Fails if the device was not still (|mean accel| not ~1 g). */
+                    if (eskf_boot_calibrate(&est, &cal) == 0) {
+                        phase = PHASE_RUN;
+                        ESP_LOGI(TAG, "boot calibration done");
+                    } else {
+                        ESP_LOGW(TAG, "boot calibration rejected; restarting");
+                        eskf_boot_cal_reset(&cal);
                     }
-                    eskf_set_bias(&est, mean, BOOT_CAL_STD_RAD_S);
-                    phase = PHASE_RUN;
-                    ESP_LOGI(TAG, "boot calibration done");
                 }
                 continue;
             }
@@ -96,6 +90,14 @@ static void sensor_task(void *arg)
                 }
             }
             flags |= HUB_FLAG_BOOT_CAL_DONE;
+
+            /* Divergence guard tripped inside the filter: recalibrate. */
+            if (!eskf_is_valid(&est)) {
+                ESP_LOGW(TAG, "ESKF invalid; re-running boot calibration");
+                eskf_boot_cal_reset(&cal);
+                phase = PHASE_BOOT_CAL;
+                continue;
+            }
 
             memset(&rep, 0, sizeof(rep));
             rep.seq = seq++;

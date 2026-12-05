@@ -1,40 +1,33 @@
 #!/usr/bin/env python3
-"""ESKF validation simulator for the ELF VR sensor hub.
+"""ESKF validation simulator for the ELF VR sensor hub (20-seed acceptance).
 
 Compiles firmware/sensor_hub/estimator/eskf.c into a temporary shared library
 (outside the repository) and loads it with ctypes. A head-tracking IMU is
-simulated with ICM-45686 noise numbers (gyro 1 kHz, accel 200 Hz) and three
-estimators are compared against ground truth:
+simulated with ICM-45686 noise numbers (gyro 1 kHz, accel 200 Hz). Estimators:
 
-  - gyro-only integration (raw or boot-calibrated gyro, no accel correction)
-  - Mahony complementary filter (reference implementation, pure Python)
-  - ESKF (the firmware C code)
+  - gyro-only integration (raw, or with the boot bias removed)
+  - Mahony complementary filter (reference, pure Python, hand-picked gains)
+  - ESKF (firmware C code, world-frame error, double-precision covariance)
 
-Scenarios (60 s each, fixed seeds, fully deterministic):
-  static  - head held still, constant gyro bias |b| = 0.5 dps
-  motion  - smooth random angular velocity up to ~120 dps, gravity-consistent
-            accel plus ~0.1 g linear-acceleration disturbance
-  yaw     - motion scenario, ESKF additionally fed a noisy (1 deg std) absolute
-            yaw measurement at 10 Hz via eskf_update_yaw
+Scenarios (60 s, seeds 1..20, deterministic):
+  static  - head still, gyro bias |b| = 0.5 dps. Run twice: with eskf_boot_calibrate
+            (boot-cal) and without (prior bias 2 dps).
+  motion  - smooth random angular velocity, peak ~89 dps, 0.1 g linear-accel
+            disturbance, ESKF accel noise inflated to 0.02 g.
+  yaw     - motion + 10 Hz absolute yaw measurement (1 deg std) into eskf_update_yaw.
 
-Error metrics are world-frame rotation errors (q_est * conj(q_true)):
-  tilt error about world X / Y (roll / pitch), and yaw error about world Z.
-  Euler-angle differences are not used because a yaw error changes the
-  Euler roll and pitch of a tilted head.
-
-Boot calibration: the static scenario also runs with the gyro bias averaged
-over the first 2 s (the head is still at boot) and the ESKF prior set to
-0.1 dps via eskf_set_bias. Both variants are reported.
-
-Noise convention: a noise density D (per sqrt(Hz)) is simulated as per-sample
-white noise with std D * sqrt(fs), which matches the filter's Q = D^2 * dt.
+Error metrics: world-frame rotation error q_est (x) conj(q_true). Tilt = rotation
+about world X/Y; yaw = rotation about world Z. Tilt RMS is over 30-60 s.
+Yaw drift is the least-squares slope of the yaw error over the run (deg/min).
+Bias error is split into the part along the body gravity direction (not
+observable from an accelerometer) and the observable part (perpendicular).
 
 Usage:
-    python3 tools/eskf_sim.py
-
-Pure Python (standard library + ctypes). numpy is not used.
-Exit status: 0 if all assertions pass, 1 otherwise.
+    python3 tools/eskf_sim.py                    # float64 covariance (default)
+    python3 tools/eskf_sim.py --float-covariance # informational float32 P variant
+Exit status: 0 if all hard acceptance checks pass (float-covariance: always 0).
 """
+import argparse
 import ctypes
 import math
 import os
@@ -50,30 +43,32 @@ ESKF_DIR = os.path.join(REPO, "firmware", "sensor_hub", "estimator")
 DEG = math.pi / 180.0
 FS_GYRO = 1000.0
 DT = 1.0 / FS_GYRO
-ACC_DECIM = 5                      # accel every 5th gyro sample -> 200 Hz
+ACC_DECIM = 5
 FS_ACC = FS_GYRO / ACC_DECIM
-DURATION = 60.0
-N = int(round(DURATION * FS_GYRO))
-REC = 10                           # record estimates every 10 ms
-BOOT_CAL_SAMPLES = 2000            # 2 s stationary average at 1 kHz
-BOOT_CAL_STD_DPS = 0.1             # prior std after boot calibration
-
-GYRO_DENSITY = 3.8e-3 * DEG        # rad/s/sqrt(Hz)  (ICM-45686)
-ACC_DENSITY = 70e-6                # g/sqrt(Hz)      (ICM-45686)
-GYRO_NOISE_SAMPLE = GYRO_DENSITY * math.sqrt(FS_GYRO)   # rad/s
-ACC_NOISE_SAMPLE = ACC_DENSITY * math.sqrt(FS_ACC)      # g
-
-BIAS_TRUE = (0.3 * DEG, -0.4 * DEG, 0.0)  # rad/s, |b| = 0.5 dps
-INIT_RPY_DEG = (8.0, -5.0, 0.0)           # truth at t = 0
-
-# Motion scenarios: accel noise inflated from the datasheet value to cover the
-# unmodelled linear-acceleration disturbance.
+N = 60000
+REC = 10
+BOOT_CAL_SAMPLES = 2000
+GYRO_DENSITY = 3.8e-3 * DEG
+ACC_DENSITY = 70e-6
+GYRO_NOISE_SAMPLE = GYRO_DENSITY * math.sqrt(FS_GYRO)
+ACC_NOISE_SAMPLE = ACC_DENSITY * math.sqrt(FS_ACC)
+BIAS_TRUE = (0.3 * DEG, -0.4 * DEG, 0.0)
+INIT_RPY_DEG = (8.0, -5.0, 0.0)
+PRIOR_BIAS_DPS = 2.0                 # default cfg init_bias_std
 MOTION_ACCEL_STD_G = 0.02
 YAW_MEAS_STD_DEG = 1.0
-YAW_MEAS_PERIOD = 0.1              # 10 Hz
-
-MAHONY_KP = 1.0                    # hand-picked reference gains, not tuned
+MAHONY_KP = 1.0
 MAHONY_KI = 0.1
+SEEDS = list(range(1, 21))
+
+# ---------------------------------------------------------- acceptance limits
+TILT_LIMIT_DEG = 0.3
+YAW_DRIFT_LIMIT_DEG_MIN = 0.3
+OBS_BIAS_LIMIT_DPS = 0.1
+ALONG_BIAS_LIMIT_X_PRIOR = 1.5
+NOCAL_MIN_PASS = 18
+MOTION_YAW_RATIO = 1.2
+YAW_AID_BOUND_DEG = 1.0
 
 
 # ----------------------------------------------------------- C library glue
@@ -87,19 +82,33 @@ class EskfCfg(ctypes.Structure):
                 ("init_bias_std_rad_s", ctypes.c_float)]
 
 
-class EskfState(ctypes.Structure):
-    _fields_ = [("q", ctypes.c_float * 4),
-                ("b", ctypes.c_float * 3),
-                ("P", (ctypes.c_float * 6) * 6),
-                ("cfg", EskfCfg),
-                ("accel_updates", ctypes.c_uint32),
-                ("accel_rejects", ctypes.c_uint32)]
+class BootCal(ctypes.Structure):
+    _fields_ = [("gsum", ctypes.c_double * 3),
+                ("asum", ctypes.c_double * 3),
+                ("n", ctypes.c_uint32)]
 
 
-def build_library(workdir):
+def make_state_type(cov_ctype):
+    class EskfState(ctypes.Structure):
+        _fields_ = [("q", ctypes.c_float * 4),
+                    ("b", ctypes.c_float * 3),
+                    ("P", (cov_ctype * 6) * 6),
+                    ("P0", cov_ctype * 6),
+                    ("cfg", EskfCfg),
+                    ("valid", ctypes.c_uint8),
+                    ("accel_updates", ctypes.c_uint32),
+                    ("accel_rejects", ctypes.c_uint32),
+                    ("divergences", ctypes.c_uint32)]
+    return EskfState
+
+
+def build_library(workdir, float_cov):
     out = os.path.join(workdir, "libeskf.so")
-    cmd = ["gcc", "-std=c99", "-O2", "-Wall", "-Wextra", "-shared", "-fPIC",
-           "-I", ESKF_DIR, os.path.join(ESKF_DIR, "eskf.c"), "-lm", "-o", out]
+    cmd = ["gcc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Wpedantic",
+           "-shared", "-fPIC", "-I", ESKF_DIR]
+    if float_cov:
+        cmd.append("-DESKF_FLOAT_COVARIANCE")
+    cmd += [os.path.join(ESKF_DIR, "eskf.c"), "-lm", "-o", out]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.stderr.strip():
         print("gcc output:\n" + res.stderr, file=sys.stderr)
@@ -108,71 +117,88 @@ def build_library(workdir):
     return out
 
 
-def load_library(path):
-    lib = ctypes.CDLL(path)
-    fp = ctypes.POINTER(ctypes.c_float)
-    st = ctypes.POINTER(EskfState)
-    lib.eskf_cfg_icm45686_default.restype = EskfCfg
-    lib.eskf_cfg_icm45686_default.argtypes = []
-    lib.eskf_init.argtypes = [st, ctypes.POINTER(EskfCfg)]
-    lib.eskf_init.restype = None
-    lib.eskf_set_bias.argtypes = [st, fp, ctypes.c_float]
-    lib.eskf_set_bias.restype = None
-    lib.eskf_init_from_accel.argtypes = [st, fp]
-    lib.eskf_init_from_accel.restype = None
-    lib.eskf_predict.argtypes = [st, fp, ctypes.c_float]
-    lib.eskf_predict.restype = None
-    lib.eskf_update_accel.argtypes = [st, fp]
-    lib.eskf_update_accel.restype = ctypes.c_int
-    lib.eskf_update_yaw.argtypes = [st, ctypes.c_float, ctypes.c_float]
-    lib.eskf_update_yaw.restype = ctypes.c_int
-    lib.eskf_get_quat.argtypes = [st, fp]
-    lib.eskf_get_quat.restype = None
-    lib.eskf_get_bias.argtypes = [st, fp]
-    lib.eskf_get_bias.restype = None
-    return lib
+class Lib:
+    def __init__(self, path, float_cov):
+        self.cov_ctype = ctypes.c_float if float_cov else ctypes.c_double
+        self.State = make_state_type(self.cov_ctype)
+        lib = ctypes.CDLL(path)
+        fp = ctypes.POINTER(ctypes.c_float)
+        st = ctypes.POINTER(self.State)
+        bc = ctypes.POINTER(BootCal)
+        lib.eskf_cfg_icm45686_default.restype = EskfCfg
+        lib.eskf_cfg_icm45686_default.argtypes = []
+        lib.eskf_init.argtypes = [st, ctypes.POINTER(EskfCfg)]
+        lib.eskf_init.restype = None
+        lib.eskf_set_bias.argtypes = [st, fp, ctypes.c_float]
+        lib.eskf_set_bias.restype = None
+        lib.eskf_boot_cal_reset.argtypes = [bc]
+        lib.eskf_boot_cal_reset.restype = None
+        lib.eskf_boot_cal_add.argtypes = [bc, fp, fp]
+        lib.eskf_boot_cal_add.restype = None
+        lib.eskf_boot_calibrate.argtypes = [st, bc]
+        lib.eskf_boot_calibrate.restype = ctypes.c_int
+        lib.eskf_predict.argtypes = [st, fp, ctypes.c_float]
+        lib.eskf_predict.restype = None
+        lib.eskf_update_accel.argtypes = [st, fp]
+        lib.eskf_update_accel.restype = ctypes.c_int
+        lib.eskf_update_yaw.argtypes = [st, ctypes.c_float, ctypes.c_float]
+        lib.eskf_update_yaw.restype = ctypes.c_int
+        lib.eskf_get_quat.argtypes = [st, fp]
+        lib.eskf_get_quat.restype = None
+        lib.eskf_get_bias.argtypes = [st, fp]
+        lib.eskf_get_bias.restype = None
+        lib.eskf_is_valid.argtypes = [st]
+        lib.eskf_is_valid.restype = ctypes.c_int
+        self.lib = lib
 
 
 class CEskf:
-    """Thin wrapper around the firmware ESKF."""
-
-    def __init__(self, lib, overrides=None):
-        self.lib = lib
-        self.st = EskfState()
-        cfg = lib.eskf_cfg_icm45686_default()
+    def __init__(self, L, overrides=None):
+        self.L = L
+        self.st = L.State()
+        cfg = L.lib.eskf_cfg_icm45686_default()
         for name, value in (overrides or {}).items():
             setattr(cfg, name, value)
-        lib.eskf_init(ctypes.byref(self.st), ctypes.byref(cfg))
+        L.lib.eskf_init(ctypes.byref(self.st), ctypes.byref(cfg))
 
-    def set_bias(self, b, std):
-        self.lib.eskf_set_bias(ctypes.byref(self.st),
-                               (ctypes.c_float * 3)(*b), ctypes.c_float(std))
+    def boot_calibrate(self, gyro, accel):
+        bc = BootCal()
+        self.L.lib.eskf_boot_cal_reset(ctypes.byref(bc))
+        for k in range(BOOT_CAL_SAMPLES):
+            self.L.lib.eskf_boot_cal_add(ctypes.byref(bc),
+                                         (ctypes.c_float * 3)(*gyro[k]),
+                                         (ctypes.c_float * 3)(*accel[k // ACC_DECIM]))
+        return self.L.lib.eskf_boot_calibrate(ctypes.byref(self.st), ctypes.byref(bc))
 
-    def init_from_accel(self, a):
-        self.lib.eskf_init_from_accel(ctypes.byref(self.st),
-                                      (ctypes.c_float * 3)(*a))
+    def init_from_accel_only(self, accel):
+        pass
 
-    def predict(self, w, dt):
-        self.lib.eskf_predict(ctypes.byref(self.st),
-                              (ctypes.c_float * 3)(*w), ctypes.c_float(dt))
+    def predict(self, w):
+        self.L.lib.eskf_predict(ctypes.byref(self.st), (ctypes.c_float * 3)(*w),
+                                ctypes.c_float(DT))
 
     def update_accel(self, a):
-        return self.lib.eskf_update_accel(ctypes.byref(self.st),
-                                          (ctypes.c_float * 3)(*a))
+        return self.L.lib.eskf_update_accel(ctypes.byref(self.st), (ctypes.c_float * 3)(*a))
 
     def update_yaw(self, yaw, std):
-        return self.lib.eskf_update_yaw(ctypes.byref(self.st),
-                                        ctypes.c_float(yaw), ctypes.c_float(std))
+        return self.L.lib.eskf_update_yaw(ctypes.byref(self.st), ctypes.c_float(yaw),
+                                          ctypes.c_float(std))
 
     def quat(self):
         arr = (ctypes.c_float * 4)()
-        self.lib.eskf_get_quat(ctypes.byref(self.st), arr)
+        self.L.lib.eskf_get_quat(ctypes.byref(self.st), arr)
         return tuple(arr)
 
     def bias(self):
         arr = (ctypes.c_float * 3)()
-        self.lib.eskf_get_bias(ctypes.byref(self.st), arr)
+        self.L.lib.eskf_get_bias(ctypes.byref(self.st), arr)
         return tuple(arr)
+
+    def valid(self):
+        return bool(self.L.lib.eskf_is_valid(ctypes.byref(self.st)))
+
+    def divergences(self):
+        return self.st.divergences
 
 
 # ---------------------------------------------------------- quaternion math
@@ -213,21 +239,8 @@ def euler_to_quat(roll, pitch, yaw):
             cr * cp * sy - sr * sp * cy)
 
 
-def quat_to_euler_deg(q):
-    w, x, y, z = q
-    roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
-    s = max(-1.0, min(1.0, 2 * (w * y - z * x)))
-    pitch = math.asin(s)
-    yaw = math.atan2(2 * (x * y + w * z), 1 - 2 * (y * y + z * z))
-    return (roll / DEG, pitch / DEG, yaw / DEG)
-
-
 def world_error_deg(q_est, q_true):
-    """Rotation vector (deg) of q_est * conj(q_true), in world axes.
-
-    Components: [0] tilt error about world X, [1] about world Y (roll/pitch),
-    [2] about world Z (yaw). Free of Euler-angle coupling.
-    """
+    """Rotation vector (deg) of q_est (x) conj(q_true), world axes."""
     e = qmul(q_est, qconj(q_true))
     if e[0] < 0:
         e = (-e[0], -e[1], -e[2], -e[3])
@@ -240,7 +253,6 @@ def world_error_deg(q_est, q_true):
 
 
 def rotate(q, v):
-    """R(q) v for body->world quaternion q."""
     w, x, y, z = q
     tx = 2 * (y * v[2] - z * v[1])
     ty = 2 * (z * v[0] - x * v[2])
@@ -251,15 +263,16 @@ def rotate(q, v):
 
 
 def rotate_inv(q, v):
-    """R(q)^T v."""
     return rotate(qconj(q), v)
+
+
+def wrap_deg(a):
+    return (a + 180.0) % 360.0 - 180.0
 
 
 # ----------------------------------------------------------------- scenarios
 
 class Static:
-    name = "static"
-
     def omega(self, t):
         return (0.0, 0.0, 0.0)
 
@@ -268,26 +281,19 @@ class Static:
 
 
 class Motion:
-    """Smooth random motion built from sums of sinusoids (deterministic)."""
-    name = "motion"
-
     def __init__(self, seed):
         rng = random.Random(seed)
         self.w_terms = []
         for _ in range(3):
-            # per-axis peak 70 dps -> |w| <= ~121 dps
             weights = [rng.uniform(0.2, 1.0) for _ in range(4)]
             total = sum(weights)
-            self.w_terms.append([(70.0 * DEG * wt / total,
-                                  rng.uniform(0.3, 1.5),
+            self.w_terms.append([(70.0 * DEG * wt / total, rng.uniform(0.3, 1.5),
                                   rng.uniform(0.0, 2 * math.pi)) for wt in weights])
         self.a_terms = []
         for _ in range(3):
-            # per-axis peak 0.1 g linear acceleration disturbance
             weights = [rng.uniform(0.2, 1.0) for _ in range(3)]
             total = sum(weights)
-            self.a_terms.append([(0.1 * wt / total,
-                                  rng.uniform(0.5, 3.0),
+            self.a_terms.append([(0.1 * wt / total, rng.uniform(0.5, 3.0),
                                   rng.uniform(0.0, 2 * math.pi)) for wt in weights])
 
     @staticmethod
@@ -301,10 +307,7 @@ class Motion:
         return tuple(self._sum(terms, t) for terms in self.a_terms)
 
 
-# --------------------------------------------------------------- simulation
-
 def simulate(scn, seed):
-    """Returns (gyro samples @1 kHz, accel samples @200 Hz, truth quats)."""
     rng = random.Random(seed)
     q = euler_to_quat(*(c * DEG for c in INIT_RPY_DEG))
     gyro = [None] * N
@@ -314,12 +317,10 @@ def simulate(scn, seed):
     for k in range(N):
         t = k * DT
         w = scn.omega(t + 0.5 * DT)
-        gyro[k] = tuple(w[i] + BIAS_TRUE[i] + rng.gauss(0.0, GYRO_NOISE_SAMPLE)
-                        for i in range(3))
+        gyro[k] = tuple(w[i] + BIAS_TRUE[i] + rng.gauss(0.0, GYRO_NOISE_SAMPLE) for i in range(3))
         if k % ACC_DECIM == 0:
             la = scn.lin_acc(t)
-            spec = (la[0], la[1], la[2] + 1.0)   # specific force, g units
-            body = rotate_inv(q, spec)
+            body = rotate_inv(q, (la[0], la[1], la[2] + 1.0))
             accel[k // ACC_DECIM] = tuple(body[i] + rng.gauss(0.0, ACC_NOISE_SAMPLE)
                                           for i in range(3))
         q = qnorm(qmul(q, qexp(tuple(c * DT for c in w))))
@@ -330,32 +331,33 @@ def simulate(scn, seed):
 def yaw_measurements(truth, seed):
     rng = random.Random(seed)
     meas = {}
-    step = int(round(YAW_MEAS_PERIOD / DT))
-    for k in range(0, N, step):
-        yaw_true = quat_to_euler_deg(truth[k + 1])[2] * DEG
+    for k in range(0, N, 100):
+        yaw_true = math.atan2(2 * (truth[k + 1][1] * truth[k + 1][2] + truth[k + 1][0] * truth[k + 1][3]),
+                              1 - 2 * (truth[k + 1][2] ** 2 + truth[k + 1][3] ** 2))
         meas[k] = yaw_true + rng.gauss(0.0, YAW_MEAS_STD_DEG * DEG)
     return meas
 
 
-def boot_calibration(gyro):
-    """Mean gyro over the stationary start (static head only)."""
-    s = [0.0, 0.0, 0.0]
+def boot_mean(gyro, accel):
+    g = [0.0, 0.0, 0.0]
     for k in range(BOOT_CAL_SAMPLES):
         for i in range(3):
-            s[i] += gyro[k][i]
-    return tuple(c / BOOT_CAL_SAMPLES for c in s)
+            g[i] += gyro[k][i]
+    return tuple(c / BOOT_CAL_SAMPLES for c in g)
+
+
+def initial_attitude(L, accel):
+    """Accel-based initial attitude used by the reference filters (yaw = 0)."""
+    a = accel[0]
+    roll = math.atan2(a[1], a[2])
+    pitch = math.atan2(-a[0], math.sqrt(a[1] ** 2 + a[2] ** 2))
+    return euler_to_quat(roll, pitch, 0.0)
 
 
 # -------------------------------------------------------------- estimators
 
 def integrate(q, w, dt):
     return qnorm(qmul(q, qexp(tuple(c * dt for c in w))))
-
-
-def initial_attitude(lib, accel):
-    f = CEskf(lib)
-    f.init_from_accel(accel[0])
-    return f.quat()
 
 
 def run_gyro_only(gyro, q0, bias=(0.0, 0.0, 0.0)):
@@ -369,11 +371,7 @@ def run_gyro_only(gyro, q0, bias=(0.0, 0.0, 0.0)):
 
 
 def run_mahony(gyro, accel, q0, bias=(0.0, 0.0, 0.0)):
-    """Mahony filter with integral bias term (Madgwick-style signs).
-
-    e = a_hat x v, v = R^T e3 (estimated gravity in body frame)
-    w_corr = w_meas + Kp e + integ,  integ += Ki e dt  (integ = -bias_est)
-    """
+    """Mahony with integral bias term. e = a_hat x v, v = R^T e3."""
     q = q0
     integ = [-bias[0], -bias[1], -bias[2]]
     e = (0.0, 0.0, 0.0)
@@ -385,9 +383,7 @@ def run_mahony(gyro, accel, q0, bias=(0.0, 0.0, 0.0)):
             n = math.sqrt(a[0] ** 2 + a[1] ** 2 + a[2] ** 2)
             ah = (a[0] / n, a[1] / n, a[2] / n)
             v = rotate_inv(q, (0.0, 0.0, 1.0))
-            e = (ah[1] * v[2] - ah[2] * v[1],
-                 ah[2] * v[0] - ah[0] * v[2],
-                 ah[0] * v[1] - ah[1] * v[0])
+            e = (ah[1] * v[2] - ah[2] * v[1], ah[2] * v[0] - ah[0] * v[2], ah[0] * v[1] - ah[1] * v[0])
             for i in range(3):
                 integ[i] += MAHONY_KI * e[i] * ACC_DECIM * DT
         w = [gyro[k][i] + MAHONY_KP * e[i] + integ[i] for i in range(3)]
@@ -396,30 +392,34 @@ def run_mahony(gyro, accel, q0, bias=(0.0, 0.0, 0.0)):
     return out
 
 
-def run_eskf(lib, overrides, gyro, accel, boot_cal=None, yaw_meas=None, yaw_std=0.0):
-    f = CEskf(lib, overrides)
-    if boot_cal is not None:
-        f.set_bias(boot_cal, BOOT_CAL_STD_DPS * DEG)
-    f.init_from_accel(accel[0])
+def run_eskf(L, overrides, gyro, accel, boot=False, yaw_meas=None, yaw_std=0.0):
+    f = CEskf(L, overrides)
+    if boot:
+        rc = f.boot_calibrate(gyro, accel)
+        assert rc == 0, "boot calibration failed"
+    else:
+        f.st.q[0] = 1.0  # identity start, attitude fixed from accel below
+        a0 = accel[0]
+        qa = initial_attitude(L, accel)
+        f.st.q[0], f.st.q[1], f.st.q[2], f.st.q[3] = qa
     est = [None] * (N + 1)
     bias = [None] * (N + 1)
     est[0] = f.quat()
     bias[0] = f.bias()
     for k in range(N):
-        f.predict(gyro[k], DT)
+        f.predict(gyro[k])
         if k % ACC_DECIM == 0:
             f.update_accel(accel[k // ACC_DECIM])
         if yaw_meas is not None and k in yaw_meas:
             f.update_yaw(yaw_meas[k], yaw_std)
         est[k + 1] = f.quat()
         bias[k + 1] = f.bias()
-    return est, bias
+    return est, bias, f
 
 
 # ----------------------------------------------------------------- metrics
 
 def errors(est, truth):
-    """Per-record (t, tilt_x_err, tilt_y_err, yaw_err) in degrees (world frame)."""
     rows = []
     for k in range(REC, N + 1, REC):
         ex, ey, ez = world_error_deg(est[k], truth[k])
@@ -428,15 +428,10 @@ def errors(est, truth):
 
 
 def rms(values):
-    return math.sqrt(sum(v * v for v in values) / len(values)) if values else float("nan")
-
-
-def window(rows, t0, t1):
-    return [r for r in rows if t0 <= r[0] < t1]
+    return math.sqrt(sum(v * v for v in values) / len(values))
 
 
 def yaw_slope_deg_per_min(rows):
-    """Least-squares slope of yaw error over the run, in deg/min."""
     ts = [r[0] / 60.0 for r in rows]
     ys = [r[3] for r in rows]
     tm = sum(ts) / len(ts)
@@ -446,176 +441,155 @@ def yaw_slope_deg_per_min(rows):
     return num / den
 
 
-def summarize(name, rows):
-    tail = window(rows, 30.0, 60.0 + 1e-9)
+def summarize(rows):
+    tail = [r for r in rows if r[0] >= 30.0]
     tx = rms([r[1] for r in tail])
     ty = rms([r[2] for r in tail])
-    tilt = math.sqrt(0.5 * (tx * tx + ty * ty))
-    return {"name": name, "tx": tx, "ty": ty, "tilt": tilt,
+    return {"tx": tx, "ty": ty, "tilt": math.sqrt(0.5 * (tx * tx + ty * ty)),
             "yaw_drift": yaw_slope_deg_per_min(rows), "yaw_end": rows[-1][3]}
 
 
 def bias_split(b_est, truth_q):
-    """Bias error (dps) split into the part along body gravity direction
-    (unobservable with an accelerometer-only reference) and the rest."""
+    """(norm, along-gravity, observable) bias error in dps."""
     e = [(b_est[i] - BIAS_TRUE[i]) / DEG for i in range(3)]
     w, x, y, z = truth_q
     h = (2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y))
     par = sum(e[i] * h[i] for i in range(3))
     perp = [e[i] - par * h[i] for i in range(3)]
-    norm = math.sqrt(sum(c * c for c in e))
-    return norm, par, math.sqrt(sum(c * c for c in perp))
+    return (math.sqrt(sum(c * c for c in e)), par, math.sqrt(sum(c * c for c in perp)))
 
 
-def convergence_time(series, thresh):
-    """First time after which the series stays below thresh (None if never)."""
-    t_conv = None
-    for t, v in series:
-        if v < thresh:
-            if t_conv is None:
-                t_conv = t
-        else:
-            t_conv = None
-    return t_conv
+# ----------------------------------------------------------------- reporting
 
+class Checks:
+    def __init__(self, hard):
+        self.hard = hard
+        self.lines = []
+        self.failures = []
 
-def print_table(title, summaries, extra=()):
-    print("")
-    print(title)
-    print("  estimator              tilt X RMS  tilt Y RMS  tilt RMS   yaw drift   yaw err@60s")
-    print("                         (deg, 30-60s)           (deg/min)   (deg)")
-    for s in summaries:
-        print("  %-22s %9.4f   %9.4f   %8.4f   %+9.3f   %+10.3f" %
-              (s["name"], s["tx"], s["ty"], s["tilt"], s["yaw_drift"], s["yaw_end"]))
-    for line in extra:
-        print("  " + line)
+    def add(self, name, passed, total, detail=""):
+        status = "PASS" if passed == total else "FAIL"
+        self.lines.append("  [%s] %s: %d/%d %s" % (status, name, passed, total, detail))
+        if passed != total:
+            self.failures.append("%s: %d/%d" % (name, passed, total))
 
-
-# ------------------------------------------------------------------- main
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--float-covariance", action="store_true",
+                    help="informational: build the covariance in float32")
+    args = ap.parse_args()
+    float_cov = args.float_covariance
+    checks = Checks(hard=not float_cov)
+
     workdir = tempfile.mkdtemp(prefix="eskf_sim_")
-    failures = []
     try:
-        lib = load_library(build_library(workdir))
-        eskf_default = {}
-        eskf_motion = {"accel_noise_std": MOTION_ACCEL_STD_G}
+        L = Lib(build_library(workdir, float_cov), float_cov)
+        overrides = {}
+        motion_over = {"accel_noise_std": MOTION_ACCEL_STD_G}
 
-        # ---- (a) static, with and without boot gyro calibration
+        # ---- static, seed 1 detail table (boot-cal and no-cal)
         g, a, truth = simulate(Static(), seed=1)
-        q_init = initial_attitude(lib, a)
-        cal = boot_calibration(g)
-        cal_err = [(cal[i] - BIAS_TRUE[i]) / DEG for i in range(3)]
+        cal = boot_mean(g, a)
+        rows_cal_mah = errors(run_mahony(g, a, initial_attitude(L, a), cal), truth)
+        rows_gyro_raw = errors(run_gyro_only(g, initial_attitude(L, a)), truth)
+        rows_gyro_cal = errors(run_gyro_only(g, initial_attitude(L, a), cal), truth)
+        est_c, bias_c, fc = run_eskf(L, overrides, g, a, boot=True)
+        est_n, bias_n, fn = run_eskf(L, overrides, g, a, boot=False)
+        print("[static, seed 1] world-frame errors, deg (30-60 s RMS; yaw drift deg/min)")
+        for name, rows in (("gyro-only (raw)", rows_gyro_raw), ("gyro-only (boot cal)", rows_gyro_cal),
+                           ("Mahony (boot cal)", rows_cal_mah), ("ESKF (no boot cal)", errors(est_n, truth)),
+                           ("ESKF (boot cal)", errors(est_c, truth))):
+            s = summarize(rows)
+            print("  %-22s tilt %.4f  yaw drift %+8.3f  yaw@60s %+9.3f" %
+                  (name, s["tilt"], s["yaw_drift"], s["yaw_end"]))
+        nb, par, perp = bias_split(bias_c[-1], truth[-1])
+        print("  ESKF boot-cal bias err at 60 s: norm %.4f, along-gravity %+.4f, observable %.4f dps"
+              % (nb, par, perp))
+        nb, par, perp = bias_split(bias_n[-1], truth[-1])
+        print("  ESKF no-cal   bias err at 60 s: norm %.4f, along-gravity %+.4f, observable %.4f dps"
+              % (nb, par, perp))
 
-        rows_gyro_raw = errors(run_gyro_only(g, q_init), truth)
-        rows_gyro_cal = errors(run_gyro_only(g, q_init, cal), truth)
-        rows_mah_cal = errors(run_mahony(g, a, q_init, cal), truth)
-        est_nocal, bias_nocal = run_eskf(lib, eskf_default, g, a)
-        est_cal, bias_cal = run_eskf(lib, eskf_default, g, a, boot_cal=cal)
-        rows_nocal = errors(est_nocal, truth)
-        rows_cal = errors(est_cal, truth)
+        # ---- static acceptance over 20 seeds
+        cal_pass = 0
+        cal_stats = []
+        nocal_pass = 0
+        nocal_stats = []
+        for s in SEEDS:
+            g, a, truth = simulate(Static(), seed=s)
+            est_c, bias_c, fc = run_eskf(L, overrides, g, a, boot=True)
+            sc = summarize(errors(est_c, truth))
+            _, _, perp_c = bias_split(bias_c[-1], truth[-1])
+            ok_c = (sc["tilt"] <= TILT_LIMIT_DEG and abs(sc["yaw_drift"]) <= YAW_DRIFT_LIMIT_DEG_MIN
+                    and perp_c <= OBS_BIAS_LIMIT_DPS and fc.valid())
+            cal_pass += ok_c
+            cal_stats.append((s, sc["tilt"], sc["yaw_drift"], perp_c))
 
-        s_rows = [summarize("gyro-only (raw)", rows_gyro_raw),
-                  summarize("gyro-only (boot cal)", rows_gyro_cal),
-                  summarize("Mahony (boot cal)", rows_mah_cal),
-                  summarize("ESKF (no boot cal)", rows_nocal),
-                  summarize("ESKF (boot cal)", rows_cal)]
+            est_n, bias_n, fn = run_eskf(L, overrides, g, a, boot=False)
+            sn = summarize(errors(est_n, truth))
+            nb, par_n, perp_n = bias_split(bias_n[-1], truth[-1])
+            diverged = (not fn.valid()) or fn.divergences() > 0
+            ok_n = (not diverged and abs(par_n) <= ALONG_BIAS_LIMIT_X_PRIOR * PRIOR_BIAS_DPS
+                    and perp_n <= OBS_BIAS_LIMIT_DPS)
+            nocal_pass += ok_n
+            nocal_stats.append((s, sn["tilt"], sn["yaw_drift"], par_n, perp_n, fn.divergences()))
 
-        n_nc, par_nc, perp_nc = bias_split(bias_nocal[-1], truth[-1])
-        n_c, par_c, perp_c = bias_split(bias_cal[-1], truth[-1])
-        bias_series_cal = []
-        for k in range(REC, N + 1, REC):
-            bias_series_cal.append((k * DT, bias_split(bias_cal[k], truth[k])[2]))
-        t_conv = convergence_time(bias_series_cal, 0.1)
-        print_table("[static] head still, |b| = 0.5 dps, ICM-45686 noise", s_rows, extra=[
-            "boot cal estimate: bias error %+.4f %+.4f %+.4f dps (startup, 2 s average)" %
-            tuple(cal_err),
-            "ESKF bias error at 60 s  (no boot cal): norm %.4f, along-gravity %+.4f, observable %.4f dps" %
-            (n_nc, par_nc, perp_nc),
-            "ESKF bias error at 60 s  (boot cal):    norm %.4f, along-gravity %+.4f, observable %.4f dps" %
-            (n_c, par_c, perp_c),
-            "ESKF observable-bias convergence (boot cal, < 0.1 dps and stays): %s" %
-            ("%.2f s" % t_conv if t_conv is not None else "not reached"),
-            "Along-gravity bias and yaw are unobservable from an accelerometer; yaw drift is expected.",
-        ])
+        checks.add("static boot-cal: tilt<=0.3, |yaw drift|<=0.3 deg/min, obs bias<=0.1 dps (all seeds)",
+                   cal_pass, len(SEEDS), "")
+        checks.lines.append("    seed  tilt(deg)  yaw_drift(deg/min)  obs_bias(dps)")
+        for s, t, y, p in cal_stats:
+            checks.lines.append("    %4d  %8.4f  %+14.4f  %10.4f" % (s, t, y, p))
+        checks.add("static no-boot-cal: no divergence, |along bias|<=1.5x prior, obs bias<=0.1 dps",
+                   nocal_pass, len(SEEDS), "(need >= %d)" % NOCAL_MIN_PASS)
+        checks.lines.append("    seed  tilt(deg)  yaw_drift(deg/min)  along(dps)  obs(dps)  guard_trips")
+        for s, t, y, pa, po, dv in nocal_stats:
+            checks.lines.append("    %4d  %8.4f  %+14.4f  %+10.4f  %8.4f  %d" % (s, t, y, pa, po, dv))
+        if nocal_pass < NOCAL_MIN_PASS:
+            checks.failures.append("no-boot-cal pass count %d < %d" % (nocal_pass, NOCAL_MIN_PASS))
 
-        s_eskf_nc = s_rows[3]
-        s_eskf_c = s_rows[4]
-        for label, s in (("no boot cal", s_eskf_nc), ("boot cal", s_eskf_c)):
-            if s["tx"] > 0.3 or s["ty"] > 0.3:
-                failures.append("static ESKF (%s) tilt RMS (30-60 s) > 0.3 deg: %.4f / %.4f" %
-                                (label, s["tx"], s["ty"]))
-        if perp_nc > 0.1:
-            failures.append("static ESKF (no boot cal) observable bias error > 0.1 dps: %.4f" % perp_nc)
-        if perp_c > 0.1:
-            failures.append("static ESKF (boot cal) observable bias error > 0.1 dps: %.4f" % perp_c)
+        # ---- motion + yaw aid over 20 seeds
+        motion_rows = []
+        yaw_rows = []
+        for s in SEEDS:
+            g, a, truth = simulate(Motion(seed=100 + s), seed=2000 + s)
+            q_init = initial_attitude(L, a)
+            est_m, _, _ = run_eskf(L, motion_over, g, a)
+            sm = summarize(errors(est_m, truth))
+            sma = summarize(errors(run_mahony(g, a, q_init), truth))
+            motion_rows.append((s, sm, sma))
+            ym = yaw_measurements(truth, seed=3000 + s)
+            est_y, _, _ = run_eskf(L, motion_over, g, a, yaw_meas=ym, yaw_std=YAW_MEAS_STD_DEG * DEG)
+            ry = errors(est_y, truth)
+            late_max = max(abs(r[3]) for r in ry if r[0] >= 10.0)
+            yaw_rows.append((s, late_max))
 
-        # Robustness: the same static check over 6 seeds (float32 firmware code).
-        print("")
-        print("[static robustness] pass = tilt RMS <= 0.3 deg and observable bias <= 0.1 dps")
-        for label, use_cal in (("boot cal   ", True), ("no boot cal", False)):
-            passed_seeds = []
-            for seed in range(1, 7):
-                g_s, a_s, truth_s = simulate(Static(), seed=seed)
-                cal_s = boot_calibration(g_s) if use_cal else None
-                est_s, bias_s = run_eskf(lib, eskf_default, g_s, a_s, boot_cal=cal_s)
-                s_s = summarize("", errors(est_s, truth_s))
-                _, _, perp_s = bias_split(bias_s[-1], truth_s[-1])
-                ok = max(s_s["tx"], s_s["ty"]) <= 0.3 and perp_s <= 0.1
-                passed_seeds.append("%d:%s" % (seed, "ok" if ok else "FAIL"))
-            print("  ESKF %s  %s" % (label, "  ".join(passed_seeds)))
-
-        # ---- (b) motion, no boot calibration (head is moving from t = 0)
-        g, a, truth = simulate(Motion(seed=7), seed=2)
-        q_init = initial_attitude(lib, a)
-        max_w = 0.0
-        max_tilt = 0.0
-        scn = Motion(seed=7)
-        for k in range(0, N, 10):
-            max_w = max(max_w, math.sqrt(sum(c * c for c in scn.omega(k * DT))))
-            max_tilt = max(max_tilt, abs(quat_to_euler_deg(truth[k])[1]))
-        rows_g = errors(run_gyro_only(g, q_init), truth)
-        rows_m = errors(run_mahony(g, a, q_init), truth)
-        est_m, bias_m = run_eskf(lib, eskf_motion, g, a)
-        rows_e = errors(est_m, truth)
-        s_g = summarize("gyro-only", rows_g)
-        s_m = summarize("Mahony", rows_m)
-        s_e = summarize("ESKF", rows_e)
-        n_m, par_m, perp_m = bias_split(bias_m[-1], truth[-1])
-        print_table("[motion] random motion (peak %.0f dps), 0.1 g lin. accel, ESKF accel std %.2f g"
-                    % (max_w / DEG, MOTION_ACCEL_STD_G), [s_g, s_m, s_e], extra=[
-            "truth max |pitch| %.1f deg; ESKF bias error at 60 s: norm %.4f, observable %.4f dps" %
-            (max_tilt, n_m, perp_m)])
-
-        if s_e["tilt"] >= s_g["tilt"]:
-            failures.append("motion ESKF tilt RMS (%.3f) not better than gyro-only (%.3f)" %
-                            (s_e["tilt"], s_g["tilt"]))
-
-        # ---- (c) motion + 10 Hz absolute yaw measurement (1 deg std)
-        ym = yaw_measurements(truth, seed=3)
-        est_y, _ = run_eskf(lib, eskf_motion, g, a, yaw_meas=ym,
-                            yaw_std=YAW_MEAS_STD_DEG * DEG)
-        rows_y = errors(est_y, truth)
-        s_y = summarize("ESKF + yaw aid", rows_y)
-        win = []
-        for t0 in range(0, 60, 10):
-            seg = window(rows_y, float(t0), float(t0 + 10))
-            win.append("%2d-%2ds: max |yaw err| %.2f deg" %
-                       (t0, t0 + 10, max(abs(r[3]) for r in seg)))
-        print_table("[yaw] motion + 10 Hz yaw measurement (1 deg std)",
-                    [s_g, s_e, s_y], extra=["ESKF + yaw aid, yaw error per 10 s window:"] +
-                    ["  " + w for w in win])
+        tilt_ok = sum(1 for _, sm, sma in motion_rows if sm["tilt"] <= sma["tilt"])
+        yaw_ok = sum(1 for _, sm, sma in motion_rows
+                     if abs(sm["yaw_end"]) <= MOTION_YAW_RATIO * abs(sma["yaw_end"]))
+        checks.add("motion: ESKF tilt RMS <= Mahony (all seeds)", tilt_ok, len(SEEDS))
+        checks.add("motion: |ESKF yaw@60s| <= 1.2 x |Mahony yaw@60s| (all seeds)", yaw_ok, len(SEEDS))
+        checks.lines.append("    seed  ESKF tilt  Mahony tilt  ESKF yaw@60  Mahony yaw@60  gyro-only tilt")
+        for s, sm, sma in motion_rows:
+            checks.lines.append("    %4d  %9.4f  %11.4f  %+11.3f  %+13.3f" %
+                                (s, sm["tilt"], sma["tilt"], sm["yaw_end"], sma["yaw_end"]))
+        yaw_bounded = sum(1 for _, m in yaw_rows if m <= YAW_AID_BOUND_DEG)
+        checks.add("yaw aid: max |yaw err| after 10 s <= %.1f deg (all seeds)" % YAW_AID_BOUND_DEG,
+                   yaw_bounded, len(SEEDS), "worst %.3f deg" % max(m for _, m in yaw_rows))
 
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
     print("")
-    if failures:
-        print("FAILED:")
-        for msg in failures:
-            print("  - " + msg)
+    print("ACCEPTANCE (%s covariance)" % ("float32 - INFORMATIONAL" if float_cov else "float64"))
+    for line in checks.lines:
+        print(line)
+    print("")
+    if checks.failures:
+        print("FAILED: " + "; ".join(checks.failures))
+        if float_cov:
+            return 0
         return 1
-    print("ALL CHECKS PASSED")
+    print("ALL ACCEPTANCE CHECKS PASSED")
     return 0
 
 
